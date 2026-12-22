@@ -42,6 +42,11 @@ export async function apiRequest(endpoint, options = {}) {
     }
 
     if (response.status === 401) {
+      // Ignore stale 401s from a token that was already replaced or cleared (e.g. during logout/re-login)
+      const currentToken = localStorage.getItem("stocktaker_token");
+      if (token && currentToken !== token) {
+        throw new Error(result?.message || "Session replaced.");
+      }
       localStorage.removeItem("stocktaker_token");
       localStorage.removeItem("stocktaker_session");
       const isRevoked = result?.code === "SESSION_REVOKED" || (result?.message && result.message.toLowerCase().includes("another device"));

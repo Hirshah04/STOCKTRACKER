@@ -28,8 +28,15 @@ export const authService = {
   },
 
   logout() {
+    const token = localStorage.getItem('stocktaker_token');
     localStorage.removeItem('stocktaker_token');
     localStorage.removeItem('stocktaker_session');
+    if (token) {
+      fetch('/api/auth/logout', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}` }
+      }).catch(() => {});
+    }
   },
 
   getCurrentUser() {

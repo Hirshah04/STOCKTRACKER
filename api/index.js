@@ -327,9 +327,10 @@ app.post('/api/auth/login', async (req, res) => {
       );
     } else {
       const store = loadLocalStore();
-      const idx = store.users.findIndex(u => 
-        (u.email && u.email.toLowerCase() === user.email.toLowerCase()) ||
-        (u.username && u.username.toLowerCase() === user.username.toLowerCase())
+      const idx = store.users.findIndex(u =>
+        (user.userId && u.userId === user.userId) ||
+        (user.email && u.email && u.email.toLowerCase() === user.email.toLowerCase()) ||
+        (user.username && u.username && u.username.toLowerCase() === user.username.toLowerCase())
       );
       if (idx !== -1) {
         store.users[idx].activeSessionId = newSessionId;
@@ -362,6 +363,40 @@ app.post('/api/auth/login', async (req, res) => {
       },
       shop: shop ? { id: shop.shopId || shop.id, name: shop.name, phone: shop.phone, email: shop.email } : null
     }, "Login successful");
+  } catch (e) {
+    return apiError(res, e.message, 500);
+  }
+});
+
+// POST /api/auth/logout - Clear activeSessionId on explicit logout
+app.post('/api/auth/logout', authenticateToken, async (req, res) => {
+  try {
+    const { userId, email, username, sessionId } = req.user;
+    if (isMongoConnected) {
+      await User.updateOne(
+        {
+          $or: [
+            ...(userId ? [{ userId }] : []),
+            ...(email ? [{ email }] : []),
+            ...(username ? [{ username }] : [])
+          ],
+          ...(sessionId ? { activeSessionId: sessionId } : {})
+        },
+        { $set: { activeSessionId: null } }
+      );
+    } else {
+      const store = loadLocalStore();
+      const idx = store.users.findIndex(u =>
+        (userId && u.userId === userId) ||
+        (email && u.email && u.email.toLowerCase() === email.toLowerCase()) ||
+        (username && u.username && u.username.toLowerCase() === username.toLowerCase())
+      );
+      if (idx !== -1 && (!sessionId || store.users[idx].activeSessionId === sessionId)) {
+        store.users[idx].activeSessionId = null;
+        saveLocalStore(store);
+      }
+    }
+    return apiSuccess(res, null, "Logged out successfully");
   } catch (e) {
     return apiError(res, e.message, 500);
   }
