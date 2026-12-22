@@ -18,6 +18,7 @@ const stockSchema = new mongoose.Schema({
   },
   price: { type: Number, default: null, min: 0 },
   brandName: { type: String, default: "", trim: true },
+  dealerName: { type: String, default: "", trim: true },
   buyDate: { type: Date, default: null },
   transactionType: {
     type: String,
@@ -38,7 +39,11 @@ const stockSchema = new mongoose.Schema({
 });
 
 // Indexes for searching, filtering, and performance
-stockSchema.index({ shopId: 1, productId: 1 });
+// Enforce one Stock record per unique product per shop
+stockSchema.index(
+  { shopId: 1, productId: 1 },
+  { unique: true, partialFilterExpression: { productId: { $gt: "" } } }
+);
 stockSchema.index({ shopId: 1, category: 1 });
 stockSchema.index({ shopId: 1, colour: 1 });
 stockSchema.index({ shopId: 1, createdAt: -1 });

@@ -22,6 +22,8 @@ const activitySchema = new mongoose.Schema({
   },
   price: { type: Number, default: null },
   brandName: { type: String, default: "" },
+  dealerName: { type: String, default: "", trim: true },
+  idempotencyKey: { type: String, default: undefined },
   buyDate: { type: Date, default: null },
   saleDate: { type: Date, default: null },
   transactionType: { type: String, default: "" },
@@ -39,5 +41,7 @@ const activitySchema = new mongoose.Schema({
 
 activitySchema.index({ shopId: 1, timestamp: -1 });
 activitySchema.index({ shopId: 1, itemId: 1 });
+activitySchema.index({ shopId: 1, productId: 1, type: 1, timestamp: -1 });
+activitySchema.index({ shopId: 1, idempotencyKey: 1 }, { unique: true, sparse: true });
 
 module.exports = mongoose.models.Activity || mongoose.model('Activity', activitySchema);

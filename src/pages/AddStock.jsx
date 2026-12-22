@@ -8,7 +8,7 @@
  *  - Configures customizable low-stock threshold alert triggers.
  * ==============================================================================
  */
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { stockService } from '../services/stockService';
 import { productService } from '../services/productService';
 import { useAuth } from '../hooks/useAuth';
@@ -18,6 +18,13 @@ import LoadingIndicator from '../components/LoadingIndicator';
 import { PlusCircle, ArrowLeft, Check, Layers, AlertCircle } from 'lucide-react';
 import './AddStock.css';
 
+function createIdempotencyKey() {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID();
+  }
+  return `idem_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+}
+
 export function AddStock({ onNavigate }) {
   const { isOwner } = useAuth();
   const { showToast } = useToast();
@@ -25,6 +32,8 @@ export function AddStock({ onNavigate }) {
   const [products, setProducts] = useState([]);
   const [loading, setLoading] = useState(true);
   const [submitting, setSubmitting] = useState(false);
+  const isSubmittingRef = useRef(false);
+  const [idempotencyKey, setIdempotencyKey] = useState(() => createIdempotencyKey());
 
   // Form Fields
   const [productId, setProductId] = useState('');
@@ -35,6 +44,7 @@ export function AddStock({ onNavigate }) {
   const [quantity, setQuantity] = useState('');
   const [price, setPrice] = useState('');
   const [brandName, setBrandName] = useState('');
+  const [dealerName, setDealerName] = useState('');
   const [buyDate, setBuyDate] = useState(getTodayString());
   const [transactionType, setTransactionType] = useState('');
   const [billNo, setBillNo] = useState('');
@@ -97,6 +107,10 @@ export function AddStock({ onNavigate }) {
       finalColour = customCol || 'Other';
     }
 
+    if (isSubmittingRef.current) {
+      return;
+    }
+    isSubmittingRef.current = true;
     setSubmitting(true);
     try {
       const res = await stockService.addStock({
@@ -107,6 +121,8 @@ export function AddStock({ onNavigate }) {
         unit: unit.toLowerCase(),
         price: price !== '' ? parseFloat(price) : null,
         brandName: brandName.trim(),
+        dealerName: dealerName.trim(),
+        idempotencyKey,
         buyDate: buyDate || undefined,
         transactionType: transactionType || undefined,
         billNo: billNo.trim() || undefined,
@@ -119,7 +135,8 @@ export function AddStock({ onNavigate }) {
 
       showToast(res.message || 'Stock added successfully!', 'success');
 
-      // Reset form
+      // Reset form and generate a fresh idempotency key for the next submission
+      setIdempotencyKey(createIdempotencyKey());
       setProductId('');
       setSelectedProduct(null);
       setColour('');
@@ -127,6 +144,7 @@ export function AddStock({ onNavigate }) {
       setQuantity('');
       setPrice('');
       setBrandName('');
+      setDealerName('');
       setBillNo('');
       setChallanNo('');
       setRagNumber('');
@@ -138,6 +156,7 @@ export function AddStock({ onNavigate }) {
     } catch (err) {
       showToast(err.message || 'Failed to add stock.', 'danger');
     } finally {
+      isSubmittingRef.current = false;
       setSubmitting(false);
     }
   };
@@ -301,6 +320,17 @@ export function AddStock({ onNavigate }) {
 
                 <div className="form-row">
                   <div className="form-group">
+                    <label>Dealer / Supplier Name (Optional)</label>
+                    <input
+                      type="text"
+                      value={dealerName}
+                      onChange={(e) => setDealerName(e.target.value)}
+                      placeholder="e.g. Dealer A, ABC Distributors"
+                      className="form-control"
+                    />
+                  </div>
+
+                  <div className="form-group">
                     <label>Brand Name (Optional)</label>
                     <input
                       type="text"
@@ -310,17 +340,17 @@ export function AddStock({ onNavigate }) {
                       className="form-control"
                     />
                   </div>
+                </div>
 
-                  <div className="form-group">
-                    <label>Buy Date (Optional)</label>
-                    <input
-                      type="date"
-                      value={buyDate}
-                      max={getTodayString()}
-                      onChange={(e) => setBuyDate(e.target.value)}
-                      className="form-control"
-                    />
-                  </div>
+                <div className="form-group">
+                  <label>Buy Date (Optional)</label>
+                  <input
+                    type="date"
+                    value={buyDate}
+                    max={getTodayString()}
+                    onChange={(e) => setBuyDate(e.target.value)}
+                    className="form-control"
+                  />
                 </div>
               </div>
 

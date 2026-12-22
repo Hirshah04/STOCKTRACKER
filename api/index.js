@@ -1326,6 +1326,7 @@ app.get('/api/products', authenticateToken, async (req, res) => {
         id: p.productId,
         productId: p.productId,
         name: p.name,
+        sku: p.sku || "",
         category: p.category,
         createdBy: p.createdBy,
         createdAt: p.createdAt,
@@ -1344,7 +1345,7 @@ app.get('/api/products', authenticateToken, async (req, res) => {
 // POST /api/products (Add Master Product - Owner & Partner Only)
 app.post('/api/products', authenticateToken, requireRole("owner", "partner"), async (req, res) => {
   try {
-    const { name, category } = req.body;
+    const { name, category, sku, productCode } = req.body;
     const shopId = req.user.shopId;
 
     if (!name || !name.trim()) {
@@ -1356,15 +1357,23 @@ app.post('/api/products', authenticateToken, requireRole("owner", "partner"), as
 
     const cleanName = name.trim();
     const cleanCategory = category.trim();
+    const cleanSku = (sku || productCode || "").trim();
 
     if (isMongoConnected) {
-      // Check for duplicate product name in same shop (case-insensitive)
-      const existing = await Product.findOne({
-        shopId,
-        name: { $regex: new RegExp(`^${cleanName.replace(/[-[\]{}()*+?.,\\^$|#\s]/g, '\\$&')}$`, 'i') }
-      });
+      // Check for duplicate product name or SKU in same shop (case-insensitive)
+      const escapeRegex = (s) => s.replace(/[-[\]{}()*+?.,\\^$|#\s]/g, '\\$&');
+      const dupConditions = [
+        { name: { $regex: new RegExp(`^${escapeRegex(cleanName)}$`, 'i') } }
+      ];
+      if (cleanSku) {
+        dupConditions.push({ sku: { $regex: new RegExp(`^${escapeRegex(cleanSku)}$`, 'i') } });
+      }
+      const existing = await Product.findOne({ shopId, $or: dupConditions });
       if (existing) {
-        return apiError(res, `Product "${cleanName}" already exists in master catalog`, 400);
+        const msg = cleanSku && existing.sku && existing.sku.toLowerCase() === cleanSku.toLowerCase()
+          ? `Product with SKU/Code "${cleanSku}" already exists in master catalog`
+          : `Product "${cleanName}" already exists in master catalog`;
+        return apiError(res, msg, 400);
       }
 
       const productId = "prod_" + Date.now() + "_" + Math.random().toString(36).substring(2, 6);
@@ -1372,6 +1381,7 @@ app.post('/api/products', authenticateToken, requireRole("owner", "partner"), as
         productId,
         shopId,
         name: cleanName,
+        sku: cleanSku,
         category: cleanCategory,
         createdBy: req.user.username
       });
@@ -1394,6 +1404,7 @@ app.post('/api/products', authenticateToken, requireRole("owner", "partner"), as
         id: product.productId,
         productId: product.productId,
         name: product.name,
+        sku: product.sku || "",
         category: product.category,
         createdBy: product.createdBy,
         createdAt: product.createdAt
@@ -1402,9 +1413,17 @@ app.post('/api/products', authenticateToken, requireRole("owner", "partner"), as
       const store = loadLocalStore();
       if (!store.products) store.products = [];
 
-      const existing = store.products.find(p => p.shopId === shopId && p.name.toLowerCase() === cleanName.toLowerCase());
+      const existing = store.products.find(p =>
+        p.shopId === shopId && (
+          p.name.toLowerCase() === cleanName.toLowerCase() ||
+          (cleanSku && p.sku && p.sku.toLowerCase() === cleanSku.toLowerCase())
+        )
+      );
       if (existing) {
-        return apiError(res, `Product "${cleanName}" already exists in master catalog`, 400);
+        const msg = cleanSku && existing.sku && existing.sku.toLowerCase() === cleanSku.toLowerCase()
+          ? `Product with SKU/Code "${cleanSku}" already exists in master catalog`
+          : `Product "${cleanName}" already exists in master catalog`;
+        return apiError(res, msg, 400);
       }
 
       const productId = "prod_" + Date.now() + "_" + Math.random().toString(36).substring(2, 6);
@@ -1413,6 +1432,7 @@ app.post('/api/products', authenticateToken, requireRole("owner", "partner"), as
         productId,
         shopId,
         name: cleanName,
+        sku: cleanSku,
         category: cleanCategory,
         createdBy: req.user.username,
         createdAt: new Date().toISOString(),
@@ -1481,6 +1501,7 @@ app.get('/api/stocks', authenticateToken, async (req, res) => {
         unit: doc.unit,
         price: doc.price,
         brandName: doc.brandName || "",
+        dealerName: doc.dealerName || "",
         buyDate: doc.buyDate,
         transactionType: doc.transactionType || "",
         billNo: doc.billNo || "",
@@ -1555,26 +1576,43 @@ app.get('/api/stocks/:id', authenticateToken, async (req, res) => {
   }
 });
 
+// In-flight idempotency guard to prevent concurrent double-submission races
+const inFlightIdempotencyKeys = new Set();
+
 // POST /api/stocks (Add Stock - Owner & Partner Only, returns 403 Forbidden for Staff!)
 app.post('/api/stocks', authenticateToken, requireRole("owner", "partner"), async (req, res) => {
+  const shopId = req.user.shopId;
+  const rawIdempotencyKey = req.body?.idempotencyKey || req.headers['x-idempotency-key'];
+  const idempotencyKey = typeof rawIdempotencyKey === 'string' && rawIdempotencyKey.trim()
+    ? rawIdempotencyKey.trim()
+    : null;
+  const lockKey = idempotencyKey ? `${shopId}::${idempotencyKey}` : null;
+
+  if (lockKey) {
+    if (inFlightIdempotencyKeys.has(lockKey)) {
+      return apiError(res, "Duplicate submission in progress. Please wait.", 409);
+    }
+    inFlightIdempotencyKeys.add(lockKey);
+  }
+
   try {
-    const shopId = req.user.shopId;
-    const { 
-      productId, 
-      colour, 
-      customColour, 
-      quantity, 
-      unit, 
-      price, 
-      brandName, 
-      buyDate, 
-      transactionType, 
-      billNo, 
-      challanNo, 
-      location, 
-      ragNumber, 
-      minStock, 
-      notes 
+    const {
+      productId,
+      colour,
+      customColour,
+      quantity,
+      unit,
+      price,
+      brandName,
+      dealerName,
+      buyDate,
+      transactionType,
+      billNo,
+      challanNo,
+      location,
+      ragNumber,
+      minStock,
+      notes
     } = req.body;
 
     if (!productId) {
@@ -1640,6 +1678,7 @@ app.post('/api/stocks', authenticateToken, requireRole("owner", "partner"), asyn
     }
 
     const cleanBrand = brandName ? brandName.trim() : "";
+    const cleanDealer = dealerName ? dealerName.trim() : "";
     const cleanLocation = location || "Shop";
     const cleanRag = ragNumber ? ragNumber.trim() : "";
     const cleanMinStock = minStock !== undefined ? parseInt(minStock, 10) : 5;
@@ -1649,6 +1688,19 @@ app.post('/api/stocks', authenticateToken, requireRole("owner", "partner"), asyn
     let productObj = null;
 
     if (isMongoConnected) {
+      // Idempotency check: if this submission was already processed, return existing stock
+      if (idempotencyKey) {
+        const existingActivity = await Activity.findOne({ shopId, idempotencyKey }).lean();
+        if (existingActivity) {
+          const existingStock = await Stock.findOne({ shopId, productId }).lean();
+          return apiSuccess(
+            res,
+            existingStock ? { ...existingStock, id: existingStock.stockId, duplicate: true } : { duplicate: true },
+            "Duplicate submission ignored (already processed)."
+          );
+        }
+      }
+
       // Fetch Product master record
       productObj = await Product.findOne({ productId, shopId });
       if (!productObj) {
@@ -1658,61 +1710,80 @@ app.post('/api/stocks', authenticateToken, requireRole("owner", "partner"), asyn
       const productName = productObj.name;
       const productCategory = productObj.category;
 
-      // Check if stock with same productId, colour, brand exists
-      let stockItem = await Stock.findOne({
-        shopId,
-        productId,
-        colour: selectedColour,
-        brandName: cleanBrand
-      });
+      const updateSet = {
+        name: productName,
+        category: productCategory,
+        unit: cleanUnit,
+        location: cleanLocation,
+        lowStockAlertEnabled: cleanLowStockAlert,
+        lowStockThreshold: cleanLowStockThreshold
+      };
+      if (selectedColour && selectedColour !== "N/A") {
+        updateSet.colour = selectedColour;
+        if (finalCustomColour) updateSet.customColour = finalCustomColour;
+      }
+      if (cleanRag) updateSet.ragNumber = cleanRag;
+      if (cleanBrand) updateSet.brandName = cleanBrand;
+      if (cleanDealer) updateSet.dealerName = cleanDealer;
+      if (parsedPrice !== null) updateSet.price = parsedPrice;
+      if (parsedBuyDate) updateSet.buyDate = parsedBuyDate;
+      if (cleanTxType) updateSet.transactionType = cleanTxType;
+      if (finalBillNo) updateSet.billNo = finalBillNo;
+      if (finalChallanNo) updateSet.challanNo = finalChallanNo;
 
+      // Single Stock record per (shopId, productId): atomically increment if exists
       let isNewStockRecord = false;
+      let stockItem = await Stock.findOneAndUpdate(
+        { shopId, productId },
+        { $inc: { quantity: qty }, $set: updateSet },
+        { new: true }
+      );
 
-      if (stockItem) {
-        // Restock
-        stockItem.quantity += qty;
-        stockItem.location = cleanLocation;
-        if (cleanRag) stockItem.ragNumber = cleanRag;
-        stockItem.unit = cleanUnit;
-        if (parsedPrice !== null) stockItem.price = parsedPrice;
-        if (parsedBuyDate) stockItem.buyDate = parsedBuyDate;
-        if (cleanTxType) stockItem.transactionType = cleanTxType;
-        if (finalBillNo) stockItem.billNo = finalBillNo;
-        if (finalChallanNo) stockItem.challanNo = finalChallanNo;
-        stockItem.lowStockAlertEnabled = cleanLowStockAlert;
-        stockItem.lowStockThreshold = cleanLowStockThreshold;
-        await stockItem.save();
-      } else {
-        // Create new Stock record
+      if (!stockItem) {
         isNewStockRecord = true;
         const stockId = "p" + Date.now() + "_" + Math.random().toString(36).substring(2, 5);
-        stockItem = await Stock.create({
-          stockId,
-          shopId,
-          productId,
-          name: productName,
-          category: productCategory,
-          colour: selectedColour,
-          customColour: finalCustomColour,
-          quantity: qty,
-          unit: cleanUnit,
-          price: parsedPrice,
-          brandName: cleanBrand,
-          buyDate: parsedBuyDate,
-          transactionType: cleanTxType,
-          billNo: finalBillNo,
-          challanNo: finalChallanNo,
-          location: cleanLocation,
-          ragNumber: cleanRag,
-          minStock: cleanMinStock,
-          lowStockAlertEnabled: cleanLowStockAlert,
-          lowStockThreshold: cleanLowStockThreshold,
-          createdBy: req.user.username
-        });
+        try {
+          stockItem = await Stock.create({
+            stockId,
+            shopId,
+            productId,
+            name: productName,
+            category: productCategory,
+            colour: selectedColour,
+            customColour: finalCustomColour,
+            quantity: qty,
+            unit: cleanUnit,
+            price: parsedPrice,
+            brandName: cleanBrand,
+            dealerName: cleanDealer,
+            buyDate: parsedBuyDate,
+            transactionType: cleanTxType,
+            billNo: finalBillNo,
+            challanNo: finalChallanNo,
+            location: cleanLocation,
+            ragNumber: cleanRag,
+            minStock: cleanMinStock,
+            lowStockAlertEnabled: cleanLowStockAlert,
+            lowStockThreshold: cleanLowStockThreshold,
+            createdBy: req.user.username
+          });
+        } catch (createErr) {
+          // Handle concurrent insert race (E11000 duplicate key on shopId+productId)
+          if (createErr.code === 11000) {
+            isNewStockRecord = false;
+            stockItem = await Stock.findOneAndUpdate(
+              { shopId, productId },
+              { $inc: { quantity: qty }, $set: updateSet },
+              { new: true }
+            );
+          } else {
+            throw createErr;
+          }
+        }
       }
 
-      // Record Activity Log
-      const activityId = "act_" + Date.now();
+      // Record separate purchase Activity Log (never overwrites previous dealer purchases)
+      const activityId = "act_" + Date.now() + "_" + Math.random().toString(36).substring(2, 5);
       let activityNotes = notes && notes.trim() ? notes.trim() : (isNewStockRecord ? "Added stock to catalog" : "Restocked item");
 
       await Activity.create({
@@ -1723,12 +1794,14 @@ app.post('/api/stocks', authenticateToken, requireRole("owner", "partner"), asyn
         itemId: stockItem.stockId,
         itemName: stockItem.name,
         category: stockItem.category,
-        colour: stockItem.colour,
-        customColour: stockItem.customColour,
+        colour: selectedColour,
+        customColour: finalCustomColour,
         quantity: qty,
-        unit: stockItem.unit,
+        unit: cleanUnit,
         price: parsedPrice,
         brandName: cleanBrand,
+        dealerName: cleanDealer,
+        ...(idempotencyKey ? { idempotencyKey } : {}),
         buyDate: parsedBuyDate,
         transactionType: cleanTxType,
         billNo: finalBillNo,
@@ -1746,6 +1819,23 @@ app.post('/api/stocks', authenticateToken, requireRole("owner", "partner"), asyn
     } else {
       // Local Storage Fallback
       const store = loadLocalStore();
+
+      if (idempotencyKey) {
+        const existingActivity = (store.activities || []).find(
+          a => a.shopId === shopId && a.idempotencyKey === idempotencyKey
+        );
+        if (existingActivity) {
+          const existingStock = (store.stocks || []).find(
+            s => s.shopId === shopId && s.productId === productId
+          );
+          return apiSuccess(
+            res,
+            existingStock ? { ...existingStock, duplicate: true } : { duplicate: true },
+            "Duplicate submission ignored (already processed)."
+          );
+        }
+      }
+
       productObj = (store.products || []).find(p => p.productId === productId && p.shopId === shopId);
       if (!productObj) {
         return apiError(res, "Selected product does not exist in master catalog", 404);
@@ -1754,13 +1844,20 @@ app.post('/api/stocks', authenticateToken, requireRole("owner", "partner"), asyn
       const productName = productObj.name;
       const productCategory = productObj.category;
 
-      let stockItem = store.stocks.find(s => s.shopId === shopId && s.productId === productId && s.colour === selectedColour && (s.brandName || "") === cleanBrand);
+      // Match single Stock record per (shopId, productId)
+      let stockItem = store.stocks.find(s => s.shopId === shopId && s.productId === productId);
 
       if (stockItem) {
-        stockItem.quantity += qty;
+        stockItem.quantity = (Number(stockItem.quantity) || 0) + qty;
         stockItem.location = cleanLocation;
         if (cleanRag) stockItem.ragNumber = cleanRag;
         stockItem.unit = cleanUnit;
+        if (selectedColour && selectedColour !== "N/A") {
+          stockItem.colour = selectedColour;
+          if (finalCustomColour) stockItem.customColour = finalCustomColour;
+        }
+        if (cleanBrand) stockItem.brandName = cleanBrand;
+        if (cleanDealer) stockItem.dealerName = cleanDealer;
         if (parsedPrice !== null) stockItem.price = parsedPrice;
         if (parsedBuyDate) stockItem.buyDate = parsedBuyDate.toISOString();
         if (cleanTxType) stockItem.transactionType = cleanTxType;
@@ -1768,8 +1865,9 @@ app.post('/api/stocks', authenticateToken, requireRole("owner", "partner"), asyn
         if (finalChallanNo) stockItem.challanNo = finalChallanNo;
         stockItem.lowStockAlertEnabled = cleanLowStockAlert;
         stockItem.lowStockThreshold = cleanLowStockThreshold;
+        stockItem.updatedAt = new Date().toISOString();
       } else {
-        const stockId = "p" + Date.now();
+        const stockId = "p" + Date.now() + "_" + Math.random().toString(36).substring(2, 5);
         stockItem = {
           id: stockId,
           stockId,
@@ -1783,6 +1881,7 @@ app.post('/api/stocks', authenticateToken, requireRole("owner", "partner"), asyn
           unit: cleanUnit,
           price: parsedPrice,
           brandName: cleanBrand,
+          dealerName: cleanDealer,
           buyDate: parsedBuyDate ? parsedBuyDate.toISOString() : null,
           transactionType: cleanTxType,
           billNo: finalBillNo,
@@ -1799,10 +1898,11 @@ app.post('/api/stocks', authenticateToken, requireRole("owner", "partner"), asyn
         store.stocks.push(stockItem);
       }
 
-      // Log Activity
+      // Log separate purchase Activity
+      const actId = "act_" + Date.now() + "_" + Math.random().toString(36).substring(2, 5);
       store.activities.unshift({
-        id: "act_" + Date.now(),
-        activityId: "act_" + Date.now(),
+        id: actId,
+        activityId: actId,
         shopId,
         type: "add",
         productId,
@@ -1815,6 +1915,8 @@ app.post('/api/stocks', authenticateToken, requireRole("owner", "partner"), asyn
         unit: cleanUnit,
         price: parsedPrice,
         brandName: cleanBrand,
+        dealerName: cleanDealer,
+        ...(idempotencyKey ? { idempotencyKey } : {}),
         buyDate: parsedBuyDate ? parsedBuyDate.toISOString() : null,
         transactionType: cleanTxType,
         billNo: finalBillNo,
@@ -1830,6 +1932,82 @@ app.post('/api/stocks', authenticateToken, requireRole("owner", "partner"), asyn
       saveLocalStore(store);
       return apiSuccess(res, stockItem, `Successfully added ${qty} ${cleanUnit.toUpperCase()} of "${productName}".`);
     }
+  } catch (e) {
+    return apiError(res, e.message, 500);
+  } finally {
+    if (lockKey) {
+      inFlightIdempotencyKeys.delete(lockKey);
+    }
+  }
+});
+
+// GET /api/stocks/:id/purchases (Dealer-wise Purchase History for a product/stock)
+app.get('/api/stocks/:id/purchases', authenticateToken, async (req, res) => {
+  try {
+    const { id } = req.params;
+    const shopId = req.user.shopId;
+
+    let stock = null;
+    let purchases = [];
+
+    if (isMongoConnected) {
+      stock = await Stock.findOne({ shopId, $or: [{ stockId: id }, { productId: id }] }).lean();
+      if (!stock) return apiError(res, "Stock item not found", 404);
+
+      const matchQuery = stock.productId
+        ? { shopId, type: "add", $or: [{ productId: stock.productId }, { itemId: stock.stockId }] }
+        : { shopId, type: "add", itemId: stock.stockId };
+
+      const docs = await Activity.find(matchQuery).sort({ buyDate: -1, timestamp: -1 }).lean();
+      purchases = docs.map(doc => ({
+        id: doc.activityId,
+        activityId: doc.activityId,
+        productId: doc.productId || stock.productId || "",
+        itemId: doc.itemId,
+        itemName: doc.itemName,
+        dealerName: doc.dealerName || "",
+        brandName: doc.brandName || "",
+        colour: doc.colour || "N/A",
+        quantity: doc.quantity,
+        unit: doc.unit,
+        price: doc.price,
+        buyDate: doc.buyDate || doc.timestamp,
+        transactionType: doc.transactionType || "",
+        billNo: doc.billNo || "",
+        challanNo: doc.challanNo || "",
+        location: doc.location || "Shop",
+        ragNumber: doc.ragNumber || "",
+        notes: doc.notes || "",
+        user: doc.user,
+        timestamp: doc.timestamp
+      }));
+    } else {
+      const store = loadLocalStore();
+      stock = (store.stocks || []).find(
+        s => s.shopId === shopId && (s.id === id || s.stockId === id || s.productId === id)
+      );
+      if (!stock) return apiError(res, "Stock item not found", 404);
+
+      const sid = stock.stockId || stock.id;
+      purchases = (store.activities || [])
+        .filter(a =>
+          a.shopId === shopId &&
+          a.type === "add" &&
+          ((stock.productId && a.productId === stock.productId) || a.itemId === sid)
+        )
+        .sort((a, b) => new Date(b.buyDate || b.timestamp) - new Date(a.buyDate || a.timestamp));
+    }
+
+    const totalPurchasedQty = purchases.reduce((sum, p) => sum + (Number(p.quantity) || 0), 0);
+    return apiSuccess(res, {
+      stock: { ...stock, id: stock.stockId || stock.id },
+      purchases,
+      summary: {
+        purchaseCount: purchases.length,
+        totalPurchasedQty,
+        availableQty: stock.quantity
+      }
+    });
   } catch (e) {
     return apiError(res, e.message, 500);
   }
@@ -2243,6 +2421,7 @@ app.get('/api/activities', authenticateToken, async (req, res) => {
         unit: doc.unit,
         price: doc.price,
         brandName: doc.brandName || "",
+        dealerName: doc.dealerName || "",
         buyDate: doc.buyDate,
         saleDate: doc.saleDate,
         transactionType: doc.transactionType || "",
@@ -2286,7 +2465,8 @@ app.get('/api/activities', authenticateToken, async (req, res) => {
         (a.notes && a.notes.toLowerCase().includes(q)) ||
         (a.billNo && a.billNo.toLowerCase().includes(q)) ||
         (a.challanNo && a.challanNo.toLowerCase().includes(q)) ||
-        (a.brandName && a.brandName.toLowerCase().includes(q))
+        (a.brandName && a.brandName.toLowerCase().includes(q)) ||
+        (a.dealerName && a.dealerName.toLowerCase().includes(q))
       );
     }
 

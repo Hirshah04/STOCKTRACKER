@@ -30,6 +30,7 @@ export function AddProduct() {
 
   // Form State
   const [name, setName] = useState('');
+  const [sku, setSku] = useState('');
   const [category, setCategory] = useState('');
 
   const loadProducts = async () => {
@@ -64,10 +65,12 @@ export function AddProduct() {
     try {
       const res = await productService.createProduct({
         name: name.trim(),
-        category: category.trim()
+        category: category.trim(),
+        sku: sku.trim()
       });
       showToast(res.message || `Product "${name}" added to master list!`, 'success');
       setName('');
+      setSku('');
       setCategory('');
       setIsModalOpen(false);
       await loadProducts();
@@ -81,14 +84,21 @@ export function AddProduct() {
   // Filtered products
   const filteredProducts = products.filter(p => {
     const q = search.toLowerCase();
-    return (p.name || '').toLowerCase().includes(q) || (p.category || '').toLowerCase().includes(q);
+    return (p.name || '').toLowerCase().includes(q) ||
+      (p.category || '').toLowerCase().includes(q) ||
+      (p.sku || '').toLowerCase().includes(q);
   });
 
   const columns = [
     {
       header: 'Product Name',
       key: 'name',
-      render: (row) => <strong style={{ color: 'var(--text-primary)' }}>{row.name}</strong>
+      render: (row) => (
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+          <strong style={{ color: 'var(--text-primary)' }}>{row.name}</strong>
+          {row.sku && <code style={{ fontSize: '0.75rem' }}>{row.sku}</code>}
+        </div>
+      )
     },
     {
       header: 'Category',
@@ -198,6 +208,16 @@ export function AddProduct() {
                     placeholder="e.g. Cotton, Polyester, Silk, Shoes, Wheat Flour"
                     required
                     autoFocus
+                  />
+                </div>
+
+                <div className="form-group">
+                  <label>Product Code / SKU (Optional)</label>
+                  <input
+                    type="text"
+                    value={sku}
+                    onChange={(e) => setSku(e.target.value)}
+                    placeholder="e.g. BRIH4200"
                   />
                 </div>
 

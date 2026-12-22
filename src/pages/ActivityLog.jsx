@@ -90,6 +90,7 @@ export function ActivityLog() {
       const billStr = (tx.billNo || '').toLowerCase();
       const challanStr = (tx.challanNo || '').toLowerCase();
       const brandStr = (tx.brandName || '').toLowerCase();
+      const dealerStr = (tx.dealerName || '').toLowerCase();
 
       const matchesSearch = !q ||
         nameStr.includes(q) ||
@@ -98,7 +99,8 @@ export function ActivityLog() {
         notesStr.includes(q) ||
         billStr.includes(q) ||
         challanStr.includes(q) ||
-        brandStr.includes(q);
+        brandStr.includes(q) ||
+        dealerStr.includes(q);
 
       const matchesType = activityType === 'all' || tx.type === activityType;
 
@@ -124,6 +126,11 @@ export function ActivityLog() {
         <div>
           <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
             <strong style={{ color: 'var(--text-primary)' }}>{row.itemName}</strong>
+            {row.dealerName && (
+              <span className="badge badge-indigo" style={{ fontSize: '0.6875rem' }}>
+                Dealer: {row.dealerName}
+              </span>
+            )}
             {row.brandName && (
               <span className="badge badge-indigo" style={{ fontSize: '0.6875rem' }}>
                 {row.brandName}

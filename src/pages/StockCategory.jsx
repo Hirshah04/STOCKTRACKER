@@ -13,7 +13,7 @@ import React, { useState, useEffect, useMemo } from 'react';
 import { stockService } from '../services/stockService';
 import { useAuth } from '../hooks/useAuth';
 import { useToast } from '../hooks/useToast';
-import { formatCurrency, formatUnit } from '../utils/formatters';
+import { formatCurrency, formatUnit, formatDate } from '../utils/formatters';
 import { exportInventoryToCSV } from '../utils/exportCSV';
 import DataTable from '../components/DataTable';
 import SearchBar from '../components/SearchBar';
@@ -27,7 +27,9 @@ import {
   PlusCircle,
   TrendingDown,
   AlertOctagon,
-  Trash2
+  Trash2,
+  History,
+  X
 } from 'lucide-react';
 import './StockCategory.css';
 
@@ -55,6 +57,28 @@ export function StockCategory({ onNavigate, onTriggerSell, onTriggerDefective })
   // Delete confirmation
   const [deleteItem, setDeleteItem] = useState(null);
   const [isDeleting, setIsDeleting] = useState(false);
+
+  // Purchase history modal
+  const [historyItem, setHistoryItem] = useState(null);
+  const [purchaseHistory, setPurchaseHistory] = useState([]);
+  const [historySummary, setHistorySummary] = useState(null);
+  const [historyLoading, setHistoryLoading] = useState(false);
+
+  const handleOpenHistory = async (row) => {
+    setHistoryItem(row);
+    setPurchaseHistory([]);
+    setHistorySummary(null);
+    setHistoryLoading(true);
+    try {
+      const res = await stockService.getPurchaseHistory(row.id || row.stockId);
+      setPurchaseHistory(res.data?.purchases || []);
+      setHistorySummary(res.data?.summary || null);
+    } catch (err) {
+      showToast('Failed to load purchase history: ' + err.message, 'danger');
+    } finally {
+      setHistoryLoading(false);
+    }
+  };
 
   const loadInventory = async () => {
     try {
@@ -227,6 +251,14 @@ export function StockCategory({ onNavigate, onTriggerSell, onTriggerDefective })
         <div className="table-actions">
           <button
             type="button"
+            className="btn-table-action"
+            title="Dealer Purchase History"
+            onClick={() => handleOpenHistory(row)}
+          >
+            <History size={15} />
+          </button>
+          <button
+            type="button"
             className="btn-table-action text-primary"
             title="Sell Stock"
             onClick={() => onTriggerSell ? onTriggerSell(row.productId || row.id) : onNavigate('sell-stock')}
@@ -351,6 +383,80 @@ export function StockCategory({ onNavigate, onTriggerSell, onTriggerDefective })
         onConfirm={handleConfirmDelete}
         onClose={() => setDeleteItem(null)}
       />
+
+      {/* Dealer-wise Purchase History Modal */}
+      {historyItem && (
+        <div className="modal-backdrop" onClick={() => setHistoryItem(null)}>
+          <div className="modal-container modal-lg" onClick={(e) => e.stopPropagation()} role="dialog" aria-modal="true">
+            <div className="modal-header">
+              <div>
+                <h3 style={{ margin: 0 }}>Purchase History: {historyItem.name}</h3>
+                {historySummary && (
+                  <p style={{ margin: '4px 0 0', fontSize: '0.8125rem', color: 'var(--text-muted)' }}>
+                    {historySummary.purchaseCount} purchase{historySummary.purchaseCount !== 1 ? 's' : ''} • Total Purchased: {historySummary.totalPurchasedQty} {formatUnit(historyItem.unit)} • Current Available: {historySummary.availableQty} {formatUnit(historyItem.unit)}
+                  </p>
+                )}
+              </div>
+              <button type="button" className="modal-close-btn" onClick={() => setHistoryItem(null)} aria-label="Close">
+                <X size={18} />
+              </button>
+            </div>
+            <div className="modal-body">
+              {historyLoading ? (
+                <LoadingIndicator text="Loading dealer purchase history..." />
+              ) : purchaseHistory.length === 0 ? (
+                <p style={{ color: 'var(--text-muted)', textAlign: 'center', padding: '24px 0' }}>
+                  No purchase records found for this product.
+                </p>
+              ) : (
+                <div className="table-container">
+                  <table className="data-table">
+                    <thead>
+                      <tr>
+                        <th>Dealer / Supplier</th>
+                        <th>Purchase Date</th>
+                        <th>Quantity</th>
+                        <th>Price</th>
+                        <th>Tx / Ref</th>
+                        <th>Location</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {purchaseHistory.map((p) => {
+                        let refStr = '-';
+                        if (p.transactionType === 'bill') refStr = `Bill${p.billNo ? `: ${p.billNo}` : ''}`;
+                        else if (p.transactionType === 'challan') refStr = `Challan${p.challanNo ? `: ${p.challanNo}` : ''}`;
+                        else if (p.transactionType === 'cash') refStr = 'Cash';
+
+                        return (
+                          <tr key={p.id || p.activityId}>
+                            <td>
+                              <strong>{p.dealerName || p.brandName || 'Unspecified'}</strong>
+                              {p.dealerName && p.brandName && (
+                                <div style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>Brand: {p.brandName}</div>
+                              )}
+                            </td>
+                            <td>{formatDate(p.buyDate || p.timestamp)}</td>
+                            <td><strong>+{p.quantity} {formatUnit(p.unit)}</strong></td>
+                            <td>{p.price !== null && p.price !== undefined ? formatCurrency(p.price) : '-'}</td>
+                            <td>{refStr}</td>
+                            <td>{p.location || 'Shop'}{p.ragNumber ? ` (${p.ragNumber})` : ''}</td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
+            <div className="modal-footer">
+              <button type="button" className="btn btn-outline" onClick={() => setHistoryItem(null)}>
+                Close
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

@@ -9,6 +9,10 @@ export const stockService = {
     return apiRequest(`/api/stocks/${id}`);
   },
 
+  async getPurchaseHistory(id) {
+    return apiRequest(`/api/stocks/${id}/purchases`);
+  },
+
   async addStock(stockData) {
     return apiRequest('/api/stocks', {
       method: 'POST',

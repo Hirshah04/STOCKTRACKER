@@ -5,10 +5,10 @@ export const productService = {
     return apiRequest('/api/products');
   },
 
-  async createProduct({ name, category }) {
+  async createProduct({ name, category, sku }) {
     return apiRequest('/api/products', {
       method: 'POST',
-      body: { name, category }
+      body: { name, category, sku }
     });
   }
 };
