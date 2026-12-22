@@ -29,38 +29,10 @@ if (fs.existsSync(distPath)) {
   app.use(express.static(path.join(__dirname, '../')));
 }
 
-// Database connection & Local Fallback Store
+// Database connection (MongoDB Only - No JSON File Storage)
 const MONGODB_URI = process.env.MONGODB_URI || process.env.DATABASE_URL || process.env.MONGODB_URI_MONGODB_URI;
 const JWT_SECRET = process.env.JWT_SECRET || 'stocktracker_jwt_secret_key_2026_super_secure';
 let isMongoConnected = false;
-
-const LOCAL_DB_PATH = path.join(__dirname, '../data_fallback.json');
-
-function loadLocalStore() {
-  try {
-    if (fs.existsSync(LOCAL_DB_PATH)) {
-      const data = fs.readFileSync(LOCAL_DB_PATH, 'utf8');
-      const parsed = JSON.parse(data);
-      if (!parsed.products) parsed.products = [];
-      return parsed;
-    }
-  } catch (e) {
-    console.error("Error reading local db fallback:", e);
-  }
-  return { shops: [], users: [], products: [], stocks: [], activities: [] };
-}
-
-function saveLocalStore(store) {
-  try {
-    const dir = path.dirname(LOCAL_DB_PATH);
-    if (!fs.existsSync(dir)) {
-      fs.mkdirSync(dir, { recursive: true });
-    }
-    fs.writeFileSync(LOCAL_DB_PATH, JSON.stringify(store, null, 2), 'utf8');
-  } catch (e) {
-    console.error("Error writing local db fallback:", e);
-  }
-}
 
 let lastMongoError = null;
 
@@ -114,14 +86,28 @@ function apiSuccess(res, data, message = "") {
     success: true, 
     data, 
     message, 
-    dbMode: isMongoConnected ? "mongodb" : "local_fallback",
+    dbMode: isMongoConnected ? "mongodb" : "disconnected",
     dbError: lastMongoError
   });
 }
 
 function apiError(res, message = "An error occurred", code = 400) {
-  return res.status(code).json({ success: false, message, dbMode: isMongoConnected ? "mongodb" : "local_fallback" });
+  return res.status(code).json({ success: false, message, dbMode: isMongoConnected ? "mongodb" : "disconnected" });
 }
+
+function requireMongoDB(req, res, next) {
+  if (req.path === '/status') return next();
+  if (!isMongoConnected) {
+    return apiError(
+      res,
+      `MongoDB is not connected (${lastMongoError || 'MONGODB_URI is not set'}). Please configure MONGODB_URI in .env.`,
+      503
+    );
+  }
+  next();
+}
+
+app.use('/api', requireMongoDB);
 
 // ================= AUTHENTICATION & AUTHORIZATION MIDDLEWARE =================
 function normalizeEmail(email) {
@@ -148,22 +134,13 @@ async function authenticateToken(req, res, next) {
 
     try {
       let user = null;
-      if (isMongoConnected) {
-        user = await User.findOne({
-          $or: [
-            { userId: decoded.userId },
-            { email: decoded.email },
-            { username: decoded.username || decoded.email }
-          ]
-        });
-      } else {
-        const store = loadLocalStore();
-        user = store.users.find(u => 
-          (decoded.userId && u.userId === decoded.userId) ||
-          (decoded.email && u.email && u.email.toLowerCase() === decoded.email.toLowerCase()) ||
-          (decoded.username && u.username && u.username.toLowerCase() === decoded.username.toLowerCase())
-        );
-      }
+      user = await User.findOne({
+        $or: [
+          { userId: decoded.userId },
+          { email: decoded.email },
+          { username: decoded.username || decoded.email }
+        ]
+      });
 
       if (!user) {
         return apiError(res, "User account no longer exists.", 401);
@@ -281,30 +258,17 @@ app.post('/api/auth/login', async (req, res) => {
     let user = null;
     let shop = null;
 
-    if (isMongoConnected) {
-      user = await User.findOne({
-        $or: [
-          { email: loginIdentifier },
-          { username: loginIdentifier }
-        ]
-      });
+    user = await User.findOne({
+      $or: [
+        { email: loginIdentifier },
+        { username: loginIdentifier }
+      ]
+    });
 
-      if (user && comparePassword(password, user.password)) {
-        shop = await Shop.findOne({ shopId: user.shopId });
-      } else {
-        user = null;
-      }
+    if (user && comparePassword(password, user.password)) {
+      shop = await Shop.findOne({ shopId: user.shopId });
     } else {
-      const store = loadLocalStore();
-      const found = store.users.find(u => 
-        (u.email && u.email.toLowerCase() === loginIdentifier) ||
-        (u.username && u.username.toLowerCase() === loginIdentifier)
-      );
-
-      if (found && comparePassword(password, found.password)) {
-        user = found;
-        shop = store.shops.find(s => s.id === user.shopId || s.shopId === user.shopId);
-      }
+      user = null;
     }
 
     if (!user) {
@@ -320,23 +284,10 @@ app.post('/api/auth/login', async (req, res) => {
     const newSessionId = crypto.randomUUID();
     user.activeSessionId = newSessionId;
 
-    if (isMongoConnected) {
-      await User.updateOne(
-        { _id: user._id },
-        { $set: { activeSessionId: newSessionId } }
-      );
-    } else {
-      const store = loadLocalStore();
-      const idx = store.users.findIndex(u =>
-        (user.userId && u.userId === user.userId) ||
-        (user.email && u.email && u.email.toLowerCase() === user.email.toLowerCase()) ||
-        (user.username && u.username && u.username.toLowerCase() === user.username.toLowerCase())
-      );
-      if (idx !== -1) {
-        store.users[idx].activeSessionId = newSessionId;
-        saveLocalStore(store);
-      }
-    }
+    await User.updateOne(
+      { _id: user._id },
+      { $set: { activeSessionId: newSessionId } }
+    );
 
     // Generate JWT Token with session info
     const tokenPayload = {
@@ -372,30 +323,17 @@ app.post('/api/auth/login', async (req, res) => {
 app.post('/api/auth/logout', authenticateToken, async (req, res) => {
   try {
     const { userId, email, username, sessionId } = req.user;
-    if (isMongoConnected) {
-      await User.updateOne(
-        {
-          $or: [
-            ...(userId ? [{ userId }] : []),
-            ...(email ? [{ email }] : []),
-            ...(username ? [{ username }] : [])
-          ],
-          ...(sessionId ? { activeSessionId: sessionId } : {})
-        },
-        { $set: { activeSessionId: null } }
-      );
-    } else {
-      const store = loadLocalStore();
-      const idx = store.users.findIndex(u =>
-        (userId && u.userId === userId) ||
-        (email && u.email && u.email.toLowerCase() === email.toLowerCase()) ||
-        (username && u.username && u.username.toLowerCase() === username.toLowerCase())
-      );
-      if (idx !== -1 && (!sessionId || store.users[idx].activeSessionId === sessionId)) {
-        store.users[idx].activeSessionId = null;
-        saveLocalStore(store);
-      }
-    }
+    await User.updateOne(
+      {
+        $or: [
+          ...(userId ? [{ userId }] : []),
+          ...(email ? [{ email }] : []),
+          ...(username ? [{ username }] : [])
+        ],
+        ...(sessionId ? { activeSessionId: sessionId } : {})
+      },
+      { $set: { activeSessionId: null } }
+    );
     return apiSuccess(res, null, "Logged out successfully");
   } catch (e) {
     return apiError(res, e.message, 500);
@@ -412,45 +350,25 @@ app.post('/api/auth/setup-email', authenticateToken, async (req, res) => {
       return apiError(res, "Please provide a valid email address", 400);
     }
 
-    if (isMongoConnected) {
-      // Check if email is already taken by another account
-      const existing = await User.findOne({
-        email: cleanEmail,
-        _id: { $ne: req.user.userId }
-      });
-      if (existing) {
+    // Check if email is already taken by another account
+    const existing = await User.findOne({
+      email: cleanEmail,
+      _id: { $ne: req.user.userId }
+    });
+    if (existing) {
+      return apiError(res, "This email address is already registered to another account", 400);
+    }
+
+    try {
+      await User.updateOne(
+        { $or: [{ userId: req.user.userId }, { _id: req.user.userId }] },
+        { $set: { email: cleanEmail } }
+      );
+    } catch (err) {
+      if (err.code === 11000) {
         return apiError(res, "This email address is already registered to another account", 400);
       }
-
-      try {
-        await User.updateOne(
-          { $or: [{ userId: req.user.userId }, { _id: req.user.userId }] },
-          { $set: { email: cleanEmail } }
-        );
-      } catch (err) {
-        if (err.code === 11000) {
-          return apiError(res, "This email address is already registered to another account", 400);
-        }
-        throw err;
-      }
-    } else {
-      const store = loadLocalStore();
-      const duplicate = store.users.find(u => 
-        u.email && u.email.toLowerCase() === cleanEmail && 
-        u.userId !== req.user.userId && u.username !== req.user.username
-      );
-      if (duplicate) {
-        return apiError(res, "This email address is already registered to another account", 400);
-      }
-
-      const idx = store.users.findIndex(u => 
-        (req.user.userId && u.userId === req.user.userId) ||
-        (req.user.username && u.username === req.user.username)
-      );
-      if (idx !== -1) {
-        store.users[idx].email = cleanEmail;
-        saveLocalStore(store);
-      }
+      throw err;
     }
 
     // Generate updated token with the new email
@@ -509,103 +427,55 @@ app.post('/api/auth/register', async (req, res) => {
     const hashedPassword = hashPassword(password);
     const sessionId = crypto.randomUUID();
 
-    if (isMongoConnected) {
-      const existingUser = await User.findOne({ email: cleanEmail });
-      if (existingUser) {
-        return apiError(res, "An account with this email address is already registered", 400);
-      }
+    const existingUser = await User.findOne({ email: cleanEmail });
+    if (existingUser) {
+      return apiError(res, "An account with this email address is already registered", 400);
+    }
 
-      const shop = await Shop.create({
-        shopId,
-        name: shopName.trim(),
-        phone: phone ? phone.trim() : "",
-        email: cleanEmail,
-        ownerEmail: cleanEmail,
-        ownerUsername: cleanEmail.split('@')[0]
-      });
+    const shop = await Shop.create({
+      shopId,
+      name: shopName.trim(),
+      phone: phone ? phone.trim() : "",
+      email: cleanEmail,
+      ownerEmail: cleanEmail,
+      ownerUsername: cleanEmail.split('@')[0]
+    });
 
-      let user;
-      try {
-        user = await User.create({
-          userId,
-          name: name || "Shop Owner",
-          email: cleanEmail,
-          username: cleanEmail.split('@')[0],
-          phone: phone ? phone.trim() : "",
-          password: hashedPassword,
-          role: "owner",
-          shopId,
-          status: "active",
-          activeSessionId: sessionId
-        });
-      } catch (createErr) {
-        if (createErr.code === 11000) {
-          return apiError(res, "An account with this email address is already registered", 400);
-        }
-        throw createErr;
-      }
-
-      const token = jwt.sign({
-        userId: user.userId,
-        email: user.email,
-        name: user.name,
-        role: user.role,
-        shopId: user.shopId,
-        sessionId
-      }, JWT_SECRET, { expiresIn: '7d' });
-
-      return apiSuccess(res, {
-        token,
-        user: { userId: user.userId, name: user.name, email: user.email, role: user.role, shopId: user.shopId },
-        shop: { id: shop.shopId, name: shop.name, phone: shop.phone, email: shop.email }
-      }, "Shop & Owner account registered successfully");
-    } else {
-      const store = loadLocalStore();
-      if (store.users.some(u => u.email && u.email.toLowerCase() === cleanEmail)) {
-        return apiError(res, "An account with this email address is already registered", 400);
-      }
-
-      const newShop = {
-        id: shopId,
-        shopId,
-        name: shopName.trim(),
-        phone: phone || "",
-        email: cleanEmail,
-        ownerEmail: cleanEmail,
-        ownerUsername: cleanEmail.split('@')[0]
-      };
-      const newUser = {
+    let user;
+    try {
+      user = await User.create({
         userId,
         name: name || "Shop Owner",
         email: cleanEmail,
         username: cleanEmail.split('@')[0],
-        phone: phone || "",
+        phone: phone ? phone.trim() : "",
         password: hashedPassword,
         role: "owner",
         shopId,
         status: "active",
         activeSessionId: sessionId
-      };
-
-      store.shops.push(newShop);
-      store.users.push(newUser);
-      saveLocalStore(store);
-
-      const token = jwt.sign({
-        userId,
-        email: cleanEmail,
-        name: newUser.name,
-        role: "owner",
-        shopId,
-        sessionId
-      }, JWT_SECRET, { expiresIn: '7d' });
-
-      return apiSuccess(res, {
-        token,
-        user: { userId, name: newUser.name, email: cleanEmail, role: "owner", shopId },
-        shop: newShop
-      }, "Shop registered in local storage fallback mode");
+      });
+    } catch (createErr) {
+      if (createErr.code === 11000) {
+        return apiError(res, "An account with this email address is already registered", 400);
+      }
+      throw createErr;
     }
+
+    const token = jwt.sign({
+      userId: user.userId,
+      email: user.email,
+      name: user.name,
+      role: user.role,
+      shopId: user.shopId,
+      sessionId
+    }, JWT_SECRET, { expiresIn: '7d' });
+
+    return apiSuccess(res, {
+      token,
+      user: { userId: user.userId, name: user.name, email: user.email, role: user.role, shopId: user.shopId },
+      shop: { id: shop.shopId, name: shop.name, phone: shop.phone, email: shop.email }
+    }, "Shop & Owner account registered successfully");
   } catch (e) {
     return apiError(res, e.message, 500);
   }
@@ -615,12 +485,7 @@ app.post('/api/auth/register', async (req, res) => {
 app.get('/api/auth/me', authenticateToken, async (req, res) => {
   try {
     let shop = null;
-    if (isMongoConnected) {
-      shop = await Shop.findOne({ shopId: req.user.shopId });
-    } else {
-      const store = loadLocalStore();
-      shop = store.shops.find(s => s.id === req.user.shopId || s.shopId === req.user.shopId);
-    }
+    shop = await Shop.findOne({ shopId: req.user.shopId });
 
     return apiSuccess(res, {
       user: req.user,
@@ -647,12 +512,7 @@ app.post('/api/auth/forgot-password/send-otp', async (req, res) => {
     const genericConfirmation = "If an account exists for this email, an OTP will be sent.";
 
     let user = null;
-    if (isMongoConnected) {
-      user = await User.findOne({ email: cleanEmail });
-    } else {
-      const store = loadLocalStore();
-      user = store.users.find(u => u.email && u.email.toLowerCase() === cleanEmail);
-    }
+    user = await User.findOne({ email: cleanEmail });
 
     if (!user) {
       return apiSuccess(res, null, genericConfirmation);
@@ -670,33 +530,19 @@ app.post('/api/auth/forgot-password/send-otp', async (req, res) => {
     const otpHash = bcrypt.hashSync(otp, 10);
     const otpExpires = new Date(now + 5 * 60 * 1000); // 5 minutes validity
 
-    if (isMongoConnected) {
-      await User.updateOne(
-        { _id: user._id },
-        {
-          $set: {
-            otpHash,
-            otpExpires,
-            otpAttempts: 0,
-            otpLastSentAt: new Date(now),
-            resetTokenHash: null,
-            resetTokenExpires: null
-          }
+    await User.updateOne(
+      { _id: user._id },
+      {
+        $set: {
+          otpHash,
+          otpExpires,
+          otpAttempts: 0,
+          otpLastSentAt: new Date(now),
+          resetTokenHash: null,
+          resetTokenExpires: null
         }
-      );
-    } else {
-      const store = loadLocalStore();
-      const idx = store.users.findIndex(u => u.email && u.email.toLowerCase() === cleanEmail);
-      if (idx !== -1) {
-        store.users[idx].otpHash = otpHash;
-        store.users[idx].otpExpires = otpExpires;
-        store.users[idx].otpAttempts = 0;
-        store.users[idx].otpLastSentAt = new Date(now);
-        store.users[idx].resetTokenHash = null;
-        store.users[idx].resetTokenExpires = null;
-        saveLocalStore(store);
       }
-    }
+    );
 
     // Send email via emailService
     await sendOtpEmail(cleanEmail, otp, 5);
@@ -723,12 +569,7 @@ app.post('/api/auth/forgot-password/verify-otp', async (req, res) => {
     }
 
     let user = null;
-    if (isMongoConnected) {
-      user = await User.findOne({ email: cleanEmail });
-    } else {
-      const store = loadLocalStore();
-      user = store.users.find(u => u.email && u.email.toLowerCase() === cleanEmail);
-    }
+    user = await User.findOne({ email: cleanEmail });
 
     if (!user || !user.otpHash) {
       return apiError(res, "Invalid or expired verification code", 400);
@@ -742,17 +583,7 @@ app.post('/api/auth/forgot-password/verify-otp', async (req, res) => {
 
     // Limit incorrect attempts (max 5)
     if ((user.otpAttempts || 0) >= 5) {
-      if (isMongoConnected) {
-        await User.updateOne({ _id: user._id }, { $set: { otpHash: null, otpExpires: null } });
-      } else {
-        const store = loadLocalStore();
-        const idx = store.users.findIndex(u => u.email && u.email.toLowerCase() === cleanEmail);
-        if (idx !== -1) {
-          store.users[idx].otpHash = null;
-          store.users[idx].otpExpires = null;
-          saveLocalStore(store);
-        }
-      }
+      await User.updateOne({ _id: user._id }, { $set: { otpHash: null, otpExpires: null } });
       return apiError(res, "Too many incorrect attempts. Please request a new verification code.", 429);
     }
 
@@ -760,16 +591,7 @@ app.post('/api/auth/forgot-password/verify-otp', async (req, res) => {
     const isMatch = bcrypt.compareSync(cleanOtp, user.otpHash);
     if (!isMatch) {
       const newAttempts = (user.otpAttempts || 0) + 1;
-      if (isMongoConnected) {
-        await User.updateOne({ _id: user._id }, { $set: { otpAttempts: newAttempts } });
-      } else {
-        const store = loadLocalStore();
-        const idx = store.users.findIndex(u => u.email && u.email.toLowerCase() === cleanEmail);
-        if (idx !== -1) {
-          store.users[idx].otpAttempts = newAttempts;
-          saveLocalStore(store);
-        }
-      }
+      await User.updateOne({ _id: user._id }, { $set: { otpAttempts: newAttempts } });
       const attemptsLeft = Math.max(0, 5 - newAttempts);
       return apiError(res, `Invalid verification code. ${attemptsLeft} attempt(s) remaining.`, 400);
     }
@@ -779,31 +601,18 @@ app.post('/api/auth/forgot-password/verify-otp', async (req, res) => {
     const resetTokenHash = crypto.createHash('sha256').update(resetToken).digest('hex');
     const resetTokenExpires = new Date(now + 10 * 60 * 1000); // 10 minutes
 
-    if (isMongoConnected) {
-      await User.updateOne(
-        { _id: user._id },
-        {
-          $set: {
-            otpHash: null,
-            otpExpires: null,
-            otpAttempts: 0,
-            resetTokenHash,
-            resetTokenExpires
-          }
+    await User.updateOne(
+      { _id: user._id },
+      {
+        $set: {
+          otpHash: null,
+          otpExpires: null,
+          otpAttempts: 0,
+          resetTokenHash,
+          resetTokenExpires
         }
-      );
-    } else {
-      const store = loadLocalStore();
-      const idx = store.users.findIndex(u => u.email && u.email.toLowerCase() === cleanEmail);
-      if (idx !== -1) {
-        store.users[idx].otpHash = null;
-        store.users[idx].otpExpires = null;
-        store.users[idx].otpAttempts = 0;
-        store.users[idx].resetTokenHash = resetTokenHash;
-        store.users[idx].resetTokenExpires = resetTokenExpires;
-        saveLocalStore(store);
       }
-    }
+    );
 
     return apiSuccess(res, { resetToken }, "Verification successful");
   } catch (e) {
@@ -836,19 +645,10 @@ app.post('/api/auth/forgot-password/reset-password', async (req, res) => {
     const now = new Date();
 
     let user = null;
-    if (isMongoConnected) {
-      user = await User.findOne({
-        resetTokenHash: tokenHash,
-        resetTokenExpires: { $gt: now }
-      });
-    } else {
-      const store = loadLocalStore();
-      user = store.users.find(u => 
-        u.resetTokenHash === tokenHash && 
-        u.resetTokenExpires && 
-        new Date(u.resetTokenExpires).getTime() > now.getTime()
-      );
-    }
+    user = await User.findOne({
+      resetTokenHash: tokenHash,
+      resetTokenExpires: { $gt: now }
+    });
 
     if (!user) {
       return apiError(res, "Password reset session has expired or is invalid. Please restart the request.", 400);
@@ -858,33 +658,19 @@ app.post('/api/auth/forgot-password/reset-password', async (req, res) => {
     // Invalidate all active sessions for this account
     const newSessionId = crypto.randomUUID();
 
-    if (isMongoConnected) {
-      await User.updateOne(
-        { _id: user._id },
-        {
-          $set: {
-            password: hashedPassword,
-            resetTokenHash: null,
-            resetTokenExpires: null,
-            otpHash: null,
-            otpExpires: null,
-            activeSessionId: newSessionId
-          }
+    await User.updateOne(
+      { _id: user._id },
+      {
+        $set: {
+          password: hashedPassword,
+          resetTokenHash: null,
+          resetTokenExpires: null,
+          otpHash: null,
+          otpExpires: null,
+          activeSessionId: newSessionId
         }
-      );
-    } else {
-      const store = loadLocalStore();
-      const idx = store.users.findIndex(u => (u.userId && u.userId === user.userId) || (u.email === user.email));
-      if (idx !== -1) {
-        store.users[idx].password = hashedPassword;
-        store.users[idx].resetTokenHash = null;
-        store.users[idx].resetTokenExpires = null;
-        store.users[idx].otpHash = null;
-        store.users[idx].otpExpires = null;
-        store.users[idx].activeSessionId = newSessionId;
-        saveLocalStore(store);
       }
-    }
+    );
 
     return apiSuccess(res, null, "Password reset successfully. Please log in with your new password.");
   } catch (e) {
@@ -900,16 +686,9 @@ app.get('/api/shops/:id', authenticateToken, async (req, res) => {
       return apiError(res, "Unauthorized access to another shop", 403);
     }
 
-    if (isMongoConnected) {
-      const shop = await Shop.findOne({ shopId: id });
-      if (!shop) return apiError(res, "Shop not found", 404);
-      return apiSuccess(res, shop);
-    } else {
-      const store = loadLocalStore();
-      const shop = store.shops.find(s => s.id === id || s.shopId === id);
-      if (!shop) return apiError(res, "Shop not found", 404);
-      return apiSuccess(res, shop);
-    }
+    const shop = await Shop.findOne({ shopId: id });
+    if (!shop) return apiError(res, "Shop not found", 404);
+    return apiSuccess(res, shop);
   } catch (e) {
     return apiError(res, e.message, 500);
   }
@@ -948,60 +727,37 @@ app.put('/api/shops/:id', authenticateToken, requireRole("owner"), async (req, r
 
     console.log(`[API:Shop] Saving profile updates for shopId=${id}:`, { name: cleanName, phone: cleanPhone, email: cleanEmail });
 
-    if (isMongoConnected) {
-      const shop = await Shop.findOneAndUpdate(
-        getShopMongoQuery(id),
-        {
-          $set: {
-            name: cleanName,
-            phone: cleanPhone,
-            email: cleanEmail,
-            ownerEmail: cleanEmail
-          }
-        },
-        { new: true }
+    const shop = await Shop.findOneAndUpdate(
+      getShopMongoQuery(id),
+      {
+        $set: {
+          name: cleanName,
+          phone: cleanPhone,
+          email: cleanEmail,
+          ownerEmail: cleanEmail
+        }
+      },
+      { new: true }
+    );
+    if (!shop) return apiError(res, "Shop not found in database", 404);
+
+    // Keep Owner user record aligned in MongoDB User collection
+    if (cleanEmail) {
+      await User.updateMany(
+        { shopId: id, role: "owner" },
+        { $set: { email: cleanEmail, phone: cleanPhone } }
       );
-      if (!shop) return apiError(res, "Shop not found in database", 404);
-
-      // Keep Owner user record aligned in MongoDB User collection
-      if (cleanEmail) {
-        await User.updateMany(
-          { shopId: id, role: "owner" },
-          { $set: { email: cleanEmail, phone: cleanPhone } }
-        );
-      }
-
-      console.log(`[API:Shop] Persisted shop updates to MongoDB Atlas successfully for shopId=${id}`);
-      return apiSuccess(res, {
-        id: shop.shopId || shop.id || String(shop._id),
-        shopId: shop.shopId || shop.id || String(shop._id),
-        name: shop.name,
-        phone: shop.phone,
-        email: shop.email,
-        ownerEmail: shop.ownerEmail
-      }, "Shop profile updated successfully in database");
-    } else {
-      const store = loadLocalStore();
-      const idx = store.shops.findIndex(s => s.id === id || s.shopId === id);
-      if (idx === -1) return apiError(res, "Shop not found", 404);
-
-      store.shops[idx].name = cleanName;
-      store.shops[idx].phone = cleanPhone;
-      store.shops[idx].email = cleanEmail;
-      store.shops[idx].ownerEmail = cleanEmail;
-
-      // Sync owner user in local fallback store
-      const ownerIdx = store.users.findIndex(u => u.shopId === id && u.role === "owner");
-      if (ownerIdx !== -1 && cleanEmail) {
-        store.users[ownerIdx].email = cleanEmail;
-        store.users[ownerIdx].phone = cleanPhone;
-      }
-
-      saveLocalStore(store);
-      console.log(`[API:Shop] Persisted shop updates to local fallback store for shopId=${id}`);
-
-      return apiSuccess(res, store.shops[idx], "Shop profile updated successfully in database");
     }
+
+    console.log(`[API:Shop] Persisted shop updates to MongoDB Atlas successfully for shopId=${id}`);
+    return apiSuccess(res, {
+      id: shop.shopId || shop.id || String(shop._id),
+      shopId: shop.shopId || shop.id || String(shop._id),
+      name: shop.name,
+      phone: shop.phone,
+      email: shop.email,
+      ownerEmail: shop.ownerEmail
+    }, "Shop profile updated successfully in database");
   } catch (e) {
     console.error('[API:Shop] Error updating shop:', e);
     return apiError(res, e.message, 500);
@@ -1029,15 +785,7 @@ app.put('/api/auth/profile', authenticateToken, async (req, res) => {
     let userDoc = null;
     let store = null;
 
-    if (isMongoConnected) {
-      userDoc = await User.findOne(userQuery);
-    } else {
-      store = loadLocalStore();
-      userDoc = store.users.find(u => 
-        (userId && u.userId === userId) ||
-        (req.user.email && u.email && u.email.toLowerCase() === req.user.email.toLowerCase())
-      );
-    }
+    userDoc = await User.findOne(userQuery);
 
     if (!userDoc) {
       return apiError(res, "User account not found in database", 404);
@@ -1055,18 +803,9 @@ app.put('/api/auth/profile', authenticateToken, async (req, res) => {
 
       // Check for email collision
       if (cleanEmail !== (userDoc.email || '').toLowerCase()) {
-        if (isMongoConnected) {
-          const duplicate = await User.findOne({ email: cleanEmail, _id: { $ne: userDoc._id } });
-          if (duplicate) {
-            return apiError(res, "This email address is already in use by another account", 400);
-          }
-        } else {
-          const duplicate = store.users.find(u => 
-            u.email && u.email.toLowerCase() === cleanEmail && (u.userId !== userDoc.userId)
-          );
-          if (duplicate) {
-            return apiError(res, "This email address is already in use by another account", 400);
-          }
+        const duplicate = await User.findOne({ email: cleanEmail, _id: { $ne: userDoc._id } });
+        if (duplicate) {
+          return apiError(res, "This email address is already in use by another account", 400);
         }
       }
     }
@@ -1085,47 +824,24 @@ app.put('/api/auth/profile', authenticateToken, async (req, res) => {
       passwordHash = hashPassword(newPassword.trim());
     }
 
-    if (isMongoConnected) {
-      await User.updateOne(
-        { _id: userDoc._id },
-        {
-          $set: {
-            name: cleanName,
-            email: cleanEmail,
-            phone: cleanPhone,
-            password: passwordHash
-          }
+    await User.updateOne(
+      { _id: userDoc._id },
+      {
+        $set: {
+          name: cleanName,
+          email: cleanEmail,
+          phone: cleanPhone,
+          password: passwordHash
         }
-      );
-
-      // If owner, keep shop owner details aligned
-      if (userDoc.role === 'owner') {
-        await Shop.updateOne(
-          getShopMongoQuery(userDoc.shopId),
-          { $set: { ownerEmail: cleanEmail, email: cleanEmail, phone: cleanPhone } }
-        );
       }
-    } else {
-      const idx = store.users.findIndex(u => 
-        (userId && u.userId === userId) ||
-        (userDoc.email && u.email && u.email.toLowerCase() === userDoc.email.toLowerCase())
-      );
-      if (idx !== -1) {
-        store.users[idx].name = cleanName;
-        store.users[idx].email = cleanEmail;
-        store.users[idx].phone = cleanPhone;
-        store.users[idx].password = passwordHash;
+    );
 
-        if (userDoc.role === 'owner') {
-          const sIdx = store.shops.findIndex(s => s.id === userDoc.shopId || s.shopId === userDoc.shopId);
-          if (sIdx !== -1) {
-            store.shops[sIdx].ownerEmail = cleanEmail;
-            store.shops[sIdx].email = cleanEmail;
-            store.shops[sIdx].phone = cleanPhone;
-          }
-        }
-        saveLocalStore(store);
-      }
+    // If owner, keep shop owner details aligned
+    if (userDoc.role === 'owner') {
+      await Shop.updateOne(
+        getShopMongoQuery(userDoc.shopId),
+        { $set: { ownerEmail: cleanEmail, email: cleanEmail, phone: cleanPhone } }
+      );
     }
 
     const sessionId = userDoc.activeSessionId || req.user.sessionId || crypto.randomUUID();
@@ -1161,34 +877,22 @@ app.get('/api/users', authenticateToken, requireRole("owner"), async (req, res) 
   try {
     const shopId = req.user.shopId;
 
-    if (isMongoConnected) {
-      const users = await User.find({
-        shopId,
-        role: { $in: ["partner", "staff"] }
-      }).select("-password -otpHash -otpExpires -resetTokenHash -resetTokenExpires");
+    const users = await User.find({
+      shopId,
+      role: { $in: ["partner", "staff"] }
+    }).select("-password -otpHash -otpExpires -resetTokenHash -resetTokenExpires");
 
-      return apiSuccess(res, users.map(u => ({
-        id: u.userId || String(u._id),
-        userId: u.userId || String(u._id),
-        name: u.name || u.username,
-        email: u.email,
-        phone: u.phone || "",
-        role: u.role,
-        shopId: u.shopId,
-        status: u.status,
-        createdAt: u.createdAt
-      })));
-    } else {
-      const store = loadLocalStore();
-      const users = store.users
-        .filter(u => u.shopId === shopId && (u.role === "partner" || u.role === "staff"))
-        .map(({ password, otpHash, otpExpires, resetTokenHash, resetTokenExpires, ...rest }) => ({
-          ...rest,
-          id: rest.userId || rest.username,
-          name: rest.name || rest.username
-        }));
-      return apiSuccess(res, users);
-    }
+    return apiSuccess(res, users.map(u => ({
+      id: u.userId || String(u._id),
+      userId: u.userId || String(u._id),
+      name: u.name || u.username,
+      email: u.email,
+      phone: u.phone || "",
+      role: u.role,
+      shopId: u.shopId,
+      status: u.status,
+      createdAt: u.createdAt
+    })));
   } catch (e) {
     return apiError(res, e.message, 500);
   }
@@ -1221,50 +925,14 @@ app.post('/api/users', authenticateToken, requireRole("owner"), async (req, res)
     const hashedPassword = hashPassword(password);
     const userId = "user_" + Date.now();
 
-    if (isMongoConnected) {
-      const existing = await User.findOne({ email: cleanEmail });
-      if (existing) {
-        return apiError(res, "An account with this email address already exists", 400);
-      }
+    const existing = await User.findOne({ email: cleanEmail });
+    if (existing) {
+      return apiError(res, "An account with this email address already exists", 400);
+    }
 
-      let user;
-      try {
-        user = await User.create({
-          userId,
-          name: cleanName,
-          email: cleanEmail,
-          username: cleanEmail.split('@')[0],
-          phone: cleanPhone,
-          password: hashedPassword,
-          role,
-          shopId,
-          status: "active"
-        });
-      } catch (createErr) {
-        if (createErr.code === 11000) {
-          return apiError(res, "An account with this email address already exists", 400);
-        }
-        throw createErr;
-      }
-
-      return apiSuccess(res, {
-        id: user.userId,
-        userId: user.userId,
-        name: user.name,
-        email: user.email,
-        phone: user.phone,
-        role: user.role,
-        shopId: user.shopId,
-        status: user.status
-      }, `${role === 'partner' ? 'Partner' : 'Staff'} account created successfully`);
-    } else {
-      const store = loadLocalStore();
-      if (store.users.some(u => u.email && u.email.toLowerCase() === cleanEmail)) {
-        return apiError(res, "An account with this email address already exists", 400);
-      }
-
-      const newUser = {
-        id: userId,
+    let user;
+    try {
+      user = await User.create({
         userId,
         name: cleanName,
         email: cleanEmail,
@@ -1274,21 +942,24 @@ app.post('/api/users', authenticateToken, requireRole("owner"), async (req, res)
         role,
         shopId,
         status: "active"
-      };
-      store.users.push(newUser);
-      saveLocalStore(store);
-
-      return apiSuccess(res, {
-        id: userId,
-        userId,
-        name: cleanName,
-        email: cleanEmail,
-        phone: cleanPhone,
-        role,
-        shopId,
-        status: "active"
-      }, `${role === 'partner' ? 'Partner' : 'Staff'} account created successfully`);
+      });
+    } catch (createErr) {
+      if (createErr.code === 11000) {
+        return apiError(res, "An account with this email address already exists", 400);
+      }
+      throw createErr;
     }
+
+    return apiSuccess(res, {
+      id: user.userId,
+      userId: user.userId,
+      name: user.name,
+      email: user.email,
+      phone: user.phone,
+      role: user.role,
+      shopId: user.shopId,
+      status: user.status
+    }, `${role === 'partner' ? 'Partner' : 'Staff'} account created successfully`);
   } catch (e) {
     return apiError(res, e.message, 500);
   }
@@ -1304,45 +975,25 @@ app.delete('/api/users/:identifier', authenticateToken, requireRole("owner"), as
       return apiError(res, "Cannot delete your own account", 400);
     }
 
-    if (isMongoConnected) {
-      const targetUser = await User.findOne({
-        shopId: req.user.shopId,
-        $or: [
-          { userId: identifier },
-          { email: cleanId },
-          { username: cleanId }
-        ]
-      });
+    const targetUser = await User.findOne({
+      shopId: req.user.shopId,
+      $or: [
+        { userId: identifier },
+        { email: cleanId },
+        { username: cleanId }
+      ]
+    });
 
-      if (!targetUser) {
-        return apiError(res, "User account not found", 404);
-      }
-
-      if (targetUser.role === 'owner') {
-        return apiError(res, "Cannot delete shop owner account", 400);
-      }
-
-      await User.deleteOne({ _id: targetUser._id });
-      return apiSuccess(res, null, "Account removed successfully");
-    } else {
-      const store = loadLocalStore();
-      const idx = store.users.findIndex(u => 
-        u.shopId === req.user.shopId &&
-        (u.userId === identifier || (u.email && u.email.toLowerCase() === cleanId) || (u.username && u.username.toLowerCase() === cleanId))
-      );
-
-      if (idx === -1) {
-        return apiError(res, "User account not found", 404);
-      }
-
-      if (store.users[idx].role === 'owner') {
-        return apiError(res, "Cannot delete shop owner account", 400);
-      }
-
-      store.users.splice(idx, 1);
-      saveLocalStore(store);
-      return apiSuccess(res, null, "Account removed successfully");
+    if (!targetUser) {
+      return apiError(res, "User account not found", 404);
     }
+
+    if (targetUser.role === 'owner') {
+      return apiError(res, "Cannot delete shop owner account", 400);
+    }
+
+    await User.deleteOne({ _id: targetUser._id });
+    return apiSuccess(res, null, "Account removed successfully");
   } catch (e) {
     return apiError(res, e.message, 500);
   }
@@ -1355,23 +1006,17 @@ app.get('/api/products', authenticateToken, async (req, res) => {
   try {
     const shopId = req.user.shopId;
 
-    if (isMongoConnected) {
-      const products = await Product.find({ shopId }).sort({ name: 1 });
-      return apiSuccess(res, products.map(p => ({
-        id: p.productId,
-        productId: p.productId,
-        name: p.name,
-        sku: p.sku || "",
-        category: p.category,
-        createdBy: p.createdBy,
-        createdAt: p.createdAt,
-        updatedAt: p.updatedAt
-      })));
-    } else {
-      const store = loadLocalStore();
-      const products = (store.products || []).filter(p => p.shopId === shopId);
-      return apiSuccess(res, products);
-    }
+    const products = await Product.find({ shopId }).sort({ name: 1 });
+    return apiSuccess(res, products.map(p => ({
+      id: p.productId,
+      productId: p.productId,
+      name: p.name,
+      sku: p.sku || "",
+      category: p.category,
+      createdBy: p.createdBy,
+      createdAt: p.createdAt,
+      updatedAt: p.updatedAt
+    })));
   } catch (e) {
     return apiError(res, e.message, 500);
   }
@@ -1394,105 +1039,55 @@ app.post('/api/products', authenticateToken, requireRole("owner", "partner"), as
     const cleanCategory = category.trim();
     const cleanSku = (sku || productCode || "").trim();
 
-    if (isMongoConnected) {
-      // Check for duplicate product name or SKU in same shop (case-insensitive)
-      const escapeRegex = (s) => s.replace(/[-[\]{}()*+?.,\\^$|#\s]/g, '\\$&');
-      const dupConditions = [
-        { name: { $regex: new RegExp(`^${escapeRegex(cleanName)}$`, 'i') } }
-      ];
-      if (cleanSku) {
-        dupConditions.push({ sku: { $regex: new RegExp(`^${escapeRegex(cleanSku)}$`, 'i') } });
-      }
-      const existing = await Product.findOne({ shopId, $or: dupConditions });
-      if (existing) {
-        const msg = cleanSku && existing.sku && existing.sku.toLowerCase() === cleanSku.toLowerCase()
-          ? `Product with SKU/Code "${cleanSku}" already exists in master catalog`
-          : `Product "${cleanName}" already exists in master catalog`;
-        return apiError(res, msg, 400);
-      }
-
-      const productId = "prod_" + Date.now() + "_" + Math.random().toString(36).substring(2, 6);
-      const product = await Product.create({
-        productId,
-        shopId,
-        name: cleanName,
-        sku: cleanSku,
-        category: cleanCategory,
-        createdBy: req.user.username
-      });
-
-      // Log activity
-      await Activity.create({
-        activityId: "act_" + Date.now(),
-        shopId,
-        type: "product_add",
-        productId: product.productId,
-        itemName: product.name,
-        category: product.category,
-        user: req.user.username,
-        role: req.user.role,
-        timestamp: new Date(),
-        notes: `Created master product "${product.name}" (${product.category})`
-      });
-
-      return apiSuccess(res, {
-        id: product.productId,
-        productId: product.productId,
-        name: product.name,
-        sku: product.sku || "",
-        category: product.category,
-        createdBy: product.createdBy,
-        createdAt: product.createdAt
-      }, `Product "${product.name}" added to master list!`);
-    } else {
-      const store = loadLocalStore();
-      if (!store.products) store.products = [];
-
-      const existing = store.products.find(p =>
-        p.shopId === shopId && (
-          p.name.toLowerCase() === cleanName.toLowerCase() ||
-          (cleanSku && p.sku && p.sku.toLowerCase() === cleanSku.toLowerCase())
-        )
-      );
-      if (existing) {
-        const msg = cleanSku && existing.sku && existing.sku.toLowerCase() === cleanSku.toLowerCase()
-          ? `Product with SKU/Code "${cleanSku}" already exists in master catalog`
-          : `Product "${cleanName}" already exists in master catalog`;
-        return apiError(res, msg, 400);
-      }
-
-      const productId = "prod_" + Date.now() + "_" + Math.random().toString(36).substring(2, 6);
-      const product = {
-        id: productId,
-        productId,
-        shopId,
-        name: cleanName,
-        sku: cleanSku,
-        category: cleanCategory,
-        createdBy: req.user.username,
-        createdAt: new Date().toISOString(),
-        updatedAt: new Date().toISOString()
-      };
-
-      store.products.push(product);
-
-      store.activities.unshift({
-        id: "act_" + Date.now(),
-        activityId: "act_" + Date.now(),
-        shopId,
-        type: "product_add",
-        productId,
-        itemName: cleanName,
-        category: cleanCategory,
-        user: req.user.username,
-        role: req.user.role,
-        timestamp: new Date().toISOString(),
-        notes: `Created master product "${cleanName}" (${cleanCategory})`
-      });
-
-      saveLocalStore(store);
-      return apiSuccess(res, product, `Product "${cleanName}" added to master list!`);
+    // Check for duplicate product name or SKU in same shop (case-insensitive)
+    const escapeRegex = (s) => s.replace(/[-[\]{}()*+?.,\\^$|#\s]/g, '\\$&');
+    const dupConditions = [
+      { name: { $regex: new RegExp(`^${escapeRegex(cleanName)}$`, 'i') } }
+    ];
+    if (cleanSku) {
+      dupConditions.push({ sku: { $regex: new RegExp(`^${escapeRegex(cleanSku)}$`, 'i') } });
     }
+    const existing = await Product.findOne({ shopId, $or: dupConditions });
+    if (existing) {
+      const msg = cleanSku && existing.sku && existing.sku.toLowerCase() === cleanSku.toLowerCase()
+        ? `Product with SKU/Code "${cleanSku}" already exists in master catalog`
+        : `Product "${cleanName}" already exists in master catalog`;
+      return apiError(res, msg, 400);
+    }
+
+    const productId = "prod_" + Date.now() + "_" + Math.random().toString(36).substring(2, 6);
+    const product = await Product.create({
+      productId,
+      shopId,
+      name: cleanName,
+      sku: cleanSku,
+      category: cleanCategory,
+      createdBy: req.user.username
+    });
+
+    // Log activity
+    await Activity.create({
+      activityId: "act_" + Date.now(),
+      shopId,
+      type: "product_add",
+      productId: product.productId,
+      itemName: product.name,
+      category: product.category,
+      user: req.user.username,
+      role: req.user.role,
+      timestamp: new Date(),
+      notes: `Created master product "${product.name}" (${product.category})`
+    });
+
+    return apiSuccess(res, {
+      id: product.productId,
+      productId: product.productId,
+      name: product.name,
+      sku: product.sku || "",
+      category: product.category,
+      createdBy: product.createdBy,
+      createdAt: product.createdAt
+    }, `Product "${product.name}" added to master list!`);
   } catch (e) {
     return apiError(res, e.message, 500);
   }
@@ -1508,56 +1103,47 @@ app.get('/api/stocks', authenticateToken, async (req, res) => {
 
     let items = [];
 
-    if (isMongoConnected) {
-      let query = { shopId };
+    let query = { shopId };
 
-      if (category && category !== "all") {
-        query.category = category;
-      }
-      if (colour && colour !== "all") {
-        query.colour = new RegExp(`^${colour}$`, 'i');
-      }
-      if (unit && unit !== "all") {
-        query.unit = unit.toLowerCase();
-      }
-
-      items = await Stock.find(query).sort({ updatedAt: -1 });
-
-      items = items.map(doc => ({
-        id: doc.stockId,
-        stockId: doc.stockId,
-        shopId: doc.shopId,
-        productId: doc.productId || "",
-        name: doc.name,
-        category: doc.category,
-        colour: doc.colour,
-        customColour: doc.customColour || "",
-        quantity: doc.quantity,
-        unit: doc.unit,
-        price: doc.price,
-        brandName: doc.brandName || "",
-        dealerName: doc.dealerName || "",
-        buyDate: doc.buyDate,
-        transactionType: doc.transactionType || "",
-        billNo: doc.billNo || "",
-        challanNo: doc.challanNo || "",
-        location: doc.location,
-        ragNumber: doc.ragNumber,
-        minStock: doc.minStock,
-        lowStockAlertEnabled: doc.lowStockAlertEnabled ?? false,
-        lowStockThreshold: doc.lowStockThreshold ?? (doc.minStock || 5),
-        createdBy: doc.createdBy,
-        createdAt: doc.createdAt,
-        updatedAt: doc.updatedAt
-      }));
-    } else {
-      const store = loadLocalStore();
-      items = store.stocks.filter(s => s.shopId === shopId).map(s => ({
-        ...s,
-        lowStockAlertEnabled: s.lowStockAlertEnabled ?? false,
-        lowStockThreshold: s.lowStockThreshold ?? (s.minStock || 5)
-      }));
+    if (category && category !== "all") {
+      query.category = category;
     }
+    if (colour && colour !== "all") {
+      query.colour = new RegExp(`^${colour}$`, 'i');
+    }
+    if (unit && unit !== "all") {
+      query.unit = unit.toLowerCase();
+    }
+
+    items = await Stock.find(query).sort({ updatedAt: -1 });
+
+    items = items.map(doc => ({
+      id: doc.stockId,
+      stockId: doc.stockId,
+      shopId: doc.shopId,
+      productId: doc.productId || "",
+      name: doc.name,
+      category: doc.category,
+      colour: doc.colour,
+      customColour: doc.customColour || "",
+      quantity: doc.quantity,
+      unit: doc.unit,
+      price: doc.price,
+      brandName: doc.brandName || "",
+      dealerName: doc.dealerName || "",
+      buyDate: doc.buyDate,
+      transactionType: doc.transactionType || "",
+      billNo: doc.billNo || "",
+      challanNo: doc.challanNo || "",
+      location: doc.location,
+      ragNumber: doc.ragNumber,
+      minStock: doc.minStock,
+      lowStockAlertEnabled: doc.lowStockAlertEnabled ?? false,
+      lowStockThreshold: doc.lowStockThreshold ?? (doc.minStock || 5),
+      createdBy: doc.createdBy,
+      createdAt: doc.createdAt,
+      updatedAt: doc.updatedAt
+    }));
 
     // Search filter (Name, Category, Colour, BrandName)
     if (search && search.trim()) {
@@ -1577,13 +1163,6 @@ app.get('/api/stocks', authenticateToken, async (req, res) => {
       else if (status === "out-of-stock") items = items.filter(i => i.quantity === 0);
     }
 
-    // Fallback filters
-    if (!isMongoConnected) {
-      if (category && category !== "all") items = items.filter(i => i.category === category);
-      if (colour && colour !== "all") items = items.filter(i => i.colour && i.colour.toLowerCase() === colour.toLowerCase());
-      if (unit && unit !== "all") items = items.filter(i => i.unit && i.unit.toLowerCase() === unit.toLowerCase());
-    }
-
     return apiSuccess(res, items);
   } catch (e) {
     return apiError(res, e.message, 500);
@@ -1596,16 +1175,9 @@ app.get('/api/stocks/:id', authenticateToken, async (req, res) => {
     const { id } = req.params;
     const shopId = req.user.shopId;
 
-    if (isMongoConnected) {
-      const doc = await Stock.findOne({ stockId: id, shopId });
-      if (!doc) return apiError(res, "Stock item not found", 404);
-      return apiSuccess(res, { ...doc.toObject(), id: doc.stockId });
-    } else {
-      const store = loadLocalStore();
-      const item = store.stocks.find(s => (s.id === id || s.stockId === id) && s.shopId === shopId);
-      if (!item) return apiError(res, "Stock item not found", 404);
-      return apiSuccess(res, item);
-    }
+    const doc = await Stock.findOne({ stockId: id, shopId });
+    if (!doc) return apiError(res, "Stock item not found", 404);
+    return apiSuccess(res, { ...doc.toObject(), id: doc.stockId });
   } catch (e) {
     return apiError(res, e.message, 500);
   }
@@ -1722,189 +1294,62 @@ app.post('/api/stocks', authenticateToken, requireRole("owner", "partner"), asyn
 
     let productObj = null;
 
-    if (isMongoConnected) {
-      // Idempotency check: if this submission was already processed, return existing stock
-      if (idempotencyKey) {
-        const existingActivity = await Activity.findOne({ shopId, idempotencyKey }).lean();
-        if (existingActivity) {
-          const existingStock = await Stock.findOne({ shopId, productId }).lean();
-          return apiSuccess(
-            res,
-            existingStock ? { ...existingStock, id: existingStock.stockId, duplicate: true } : { duplicate: true },
-            "Duplicate submission ignored (already processed)."
-          );
-        }
-      }
-
-      // Fetch Product master record
-      productObj = await Product.findOne({ productId, shopId });
-      if (!productObj) {
-        return apiError(res, "Selected product does not exist in master catalog", 404);
-      }
-
-      const productName = productObj.name;
-      const productCategory = productObj.category;
-
-      const updateSet = {
-        name: productName,
-        category: productCategory,
-        unit: cleanUnit,
-        location: cleanLocation,
-        lowStockAlertEnabled: cleanLowStockAlert,
-        lowStockThreshold: cleanLowStockThreshold
-      };
-      if (selectedColour && selectedColour !== "N/A") {
-        updateSet.colour = selectedColour;
-        if (finalCustomColour) updateSet.customColour = finalCustomColour;
-      }
-      if (cleanRag) updateSet.ragNumber = cleanRag;
-      if (cleanBrand) updateSet.brandName = cleanBrand;
-      if (cleanDealer) updateSet.dealerName = cleanDealer;
-      if (parsedPrice !== null) updateSet.price = parsedPrice;
-      if (parsedBuyDate) updateSet.buyDate = parsedBuyDate;
-      if (cleanTxType) updateSet.transactionType = cleanTxType;
-      if (finalBillNo) updateSet.billNo = finalBillNo;
-      if (finalChallanNo) updateSet.challanNo = finalChallanNo;
-
-      // Single Stock record per (shopId, productId): atomically increment if exists
-      let isNewStockRecord = false;
-      let stockItem = await Stock.findOneAndUpdate(
-        { shopId, productId },
-        { $inc: { quantity: qty }, $set: updateSet },
-        { new: true }
-      );
-
-      if (!stockItem) {
-        isNewStockRecord = true;
-        const stockId = "p" + Date.now() + "_" + Math.random().toString(36).substring(2, 5);
-        try {
-          stockItem = await Stock.create({
-            stockId,
-            shopId,
-            productId,
-            name: productName,
-            category: productCategory,
-            colour: selectedColour,
-            customColour: finalCustomColour,
-            quantity: qty,
-            unit: cleanUnit,
-            price: parsedPrice,
-            brandName: cleanBrand,
-            dealerName: cleanDealer,
-            buyDate: parsedBuyDate,
-            transactionType: cleanTxType,
-            billNo: finalBillNo,
-            challanNo: finalChallanNo,
-            location: cleanLocation,
-            ragNumber: cleanRag,
-            minStock: cleanMinStock,
-            lowStockAlertEnabled: cleanLowStockAlert,
-            lowStockThreshold: cleanLowStockThreshold,
-            createdBy: req.user.username
-          });
-        } catch (createErr) {
-          // Handle concurrent insert race (E11000 duplicate key on shopId+productId)
-          if (createErr.code === 11000) {
-            isNewStockRecord = false;
-            stockItem = await Stock.findOneAndUpdate(
-              { shopId, productId },
-              { $inc: { quantity: qty }, $set: updateSet },
-              { new: true }
-            );
-          } else {
-            throw createErr;
-          }
-        }
-      }
-
-      // Record separate purchase Activity Log (never overwrites previous dealer purchases)
-      const activityId = "act_" + Date.now() + "_" + Math.random().toString(36).substring(2, 5);
-      let activityNotes = notes && notes.trim() ? notes.trim() : (isNewStockRecord ? "Added stock to catalog" : "Restocked item");
-
-      await Activity.create({
-        activityId,
-        shopId,
-        type: "add",
-        productId,
-        itemId: stockItem.stockId,
-        itemName: stockItem.name,
-        category: stockItem.category,
-        colour: selectedColour,
-        customColour: finalCustomColour,
-        quantity: qty,
-        unit: cleanUnit,
-        price: parsedPrice,
-        brandName: cleanBrand,
-        dealerName: cleanDealer,
-        ...(idempotencyKey ? { idempotencyKey } : {}),
-        buyDate: parsedBuyDate,
-        transactionType: cleanTxType,
-        billNo: finalBillNo,
-        challanNo: finalChallanNo,
-        user: req.user.username,
-        role: req.user.role,
-        timestamp: new Date(),
-        notes: activityNotes,
-        location: cleanLocation,
-        ragNumber: cleanRag
-      });
-
-      return apiSuccess(res, { ...stockItem.toObject(), id: stockItem.stockId }, `Successfully added ${qty} ${cleanUnit.toUpperCase()} of "${productName}".`);
-
-    } else {
-      // Local Storage Fallback
-      const store = loadLocalStore();
-
-      if (idempotencyKey) {
-        const existingActivity = (store.activities || []).find(
-          a => a.shopId === shopId && a.idempotencyKey === idempotencyKey
+    // Idempotency check: if this submission was already processed, return existing stock
+    if (idempotencyKey) {
+      const existingActivity = await Activity.findOne({ shopId, idempotencyKey }).lean();
+      if (existingActivity) {
+        const existingStock = await Stock.findOne({ shopId, productId }).lean();
+        return apiSuccess(
+          res,
+          existingStock ? { ...existingStock, id: existingStock.stockId, duplicate: true } : { duplicate: true },
+          "Duplicate submission ignored (already processed)."
         );
-        if (existingActivity) {
-          const existingStock = (store.stocks || []).find(
-            s => s.shopId === shopId && s.productId === productId
-          );
-          return apiSuccess(
-            res,
-            existingStock ? { ...existingStock, duplicate: true } : { duplicate: true },
-            "Duplicate submission ignored (already processed)."
-          );
-        }
       }
+    }
 
-      productObj = (store.products || []).find(p => p.productId === productId && p.shopId === shopId);
-      if (!productObj) {
-        return apiError(res, "Selected product does not exist in master catalog", 404);
-      }
+    // Fetch Product master record
+    productObj = await Product.findOne({ productId, shopId });
+    if (!productObj) {
+      return apiError(res, "Selected product does not exist in master catalog", 404);
+    }
 
-      const productName = productObj.name;
-      const productCategory = productObj.category;
+    const productName = productObj.name;
+    const productCategory = productObj.category;
 
-      // Match single Stock record per (shopId, productId)
-      let stockItem = store.stocks.find(s => s.shopId === shopId && s.productId === productId);
+    const updateSet = {
+      name: productName,
+      category: productCategory,
+      unit: cleanUnit,
+      location: cleanLocation,
+      lowStockAlertEnabled: cleanLowStockAlert,
+      lowStockThreshold: cleanLowStockThreshold
+    };
+    if (selectedColour && selectedColour !== "N/A") {
+      updateSet.colour = selectedColour;
+      if (finalCustomColour) updateSet.customColour = finalCustomColour;
+    }
+    if (cleanRag) updateSet.ragNumber = cleanRag;
+    if (cleanBrand) updateSet.brandName = cleanBrand;
+    if (cleanDealer) updateSet.dealerName = cleanDealer;
+    if (parsedPrice !== null) updateSet.price = parsedPrice;
+    if (parsedBuyDate) updateSet.buyDate = parsedBuyDate;
+    if (cleanTxType) updateSet.transactionType = cleanTxType;
+    if (finalBillNo) updateSet.billNo = finalBillNo;
+    if (finalChallanNo) updateSet.challanNo = finalChallanNo;
 
-      if (stockItem) {
-        stockItem.quantity = (Number(stockItem.quantity) || 0) + qty;
-        stockItem.location = cleanLocation;
-        if (cleanRag) stockItem.ragNumber = cleanRag;
-        stockItem.unit = cleanUnit;
-        if (selectedColour && selectedColour !== "N/A") {
-          stockItem.colour = selectedColour;
-          if (finalCustomColour) stockItem.customColour = finalCustomColour;
-        }
-        if (cleanBrand) stockItem.brandName = cleanBrand;
-        if (cleanDealer) stockItem.dealerName = cleanDealer;
-        if (parsedPrice !== null) stockItem.price = parsedPrice;
-        if (parsedBuyDate) stockItem.buyDate = parsedBuyDate.toISOString();
-        if (cleanTxType) stockItem.transactionType = cleanTxType;
-        if (finalBillNo) stockItem.billNo = finalBillNo;
-        if (finalChallanNo) stockItem.challanNo = finalChallanNo;
-        stockItem.lowStockAlertEnabled = cleanLowStockAlert;
-        stockItem.lowStockThreshold = cleanLowStockThreshold;
-        stockItem.updatedAt = new Date().toISOString();
-      } else {
-        const stockId = "p" + Date.now() + "_" + Math.random().toString(36).substring(2, 5);
-        stockItem = {
-          id: stockId,
+    // Single Stock record per (shopId, productId): atomically increment if exists
+    let isNewStockRecord = false;
+    let stockItem = await Stock.findOneAndUpdate(
+      { shopId, productId },
+      { $inc: { quantity: qty }, $set: updateSet },
+      { new: true }
+    );
+
+    if (!stockItem) {
+      isNewStockRecord = true;
+      const stockId = "p" + Date.now() + "_" + Math.random().toString(36).substring(2, 5);
+      try {
+        stockItem = await Stock.create({
           stockId,
           shopId,
           productId,
@@ -1917,7 +1362,7 @@ app.post('/api/stocks', authenticateToken, requireRole("owner", "partner"), asyn
           price: parsedPrice,
           brandName: cleanBrand,
           dealerName: cleanDealer,
-          buyDate: parsedBuyDate ? parsedBuyDate.toISOString() : null,
+          buyDate: parsedBuyDate,
           transactionType: cleanTxType,
           billNo: finalBillNo,
           challanNo: finalChallanNo,
@@ -1926,47 +1371,57 @@ app.post('/api/stocks', authenticateToken, requireRole("owner", "partner"), asyn
           minStock: cleanMinStock,
           lowStockAlertEnabled: cleanLowStockAlert,
           lowStockThreshold: cleanLowStockThreshold,
-          createdBy: req.user.username,
-          createdAt: new Date().toISOString(),
-          updatedAt: new Date().toISOString()
-        };
-        store.stocks.push(stockItem);
+          createdBy: req.user.username
+        });
+      } catch (createErr) {
+        // Handle concurrent insert race (E11000 duplicate key on shopId+productId)
+        if (createErr.code === 11000) {
+          isNewStockRecord = false;
+          stockItem = await Stock.findOneAndUpdate(
+            { shopId, productId },
+            { $inc: { quantity: qty }, $set: updateSet },
+            { new: true }
+          );
+        } else {
+          throw createErr;
+        }
       }
-
-      // Log separate purchase Activity
-      const actId = "act_" + Date.now() + "_" + Math.random().toString(36).substring(2, 5);
-      store.activities.unshift({
-        id: actId,
-        activityId: actId,
-        shopId,
-        type: "add",
-        productId,
-        itemId: stockItem.id,
-        itemName: productName,
-        category: productCategory,
-        colour: selectedColour,
-        customColour: finalCustomColour,
-        quantity: qty,
-        unit: cleanUnit,
-        price: parsedPrice,
-        brandName: cleanBrand,
-        dealerName: cleanDealer,
-        ...(idempotencyKey ? { idempotencyKey } : {}),
-        buyDate: parsedBuyDate ? parsedBuyDate.toISOString() : null,
-        transactionType: cleanTxType,
-        billNo: finalBillNo,
-        challanNo: finalChallanNo,
-        user: req.user.username,
-        role: req.user.role,
-        timestamp: new Date().toISOString(),
-        notes: notes || "Added stock to catalog",
-        location: cleanLocation,
-        ragNumber: cleanRag
-      });
-
-      saveLocalStore(store);
-      return apiSuccess(res, stockItem, `Successfully added ${qty} ${cleanUnit.toUpperCase()} of "${productName}".`);
     }
+
+    // Record separate purchase Activity Log (never overwrites previous dealer purchases)
+    const activityId = "act_" + Date.now() + "_" + Math.random().toString(36).substring(2, 5);
+    let activityNotes = notes && notes.trim() ? notes.trim() : (isNewStockRecord ? "Added stock to catalog" : "Restocked item");
+
+    await Activity.create({
+      activityId,
+      shopId,
+      type: "add",
+      productId,
+      itemId: stockItem.stockId,
+      itemName: stockItem.name,
+      category: stockItem.category,
+      colour: selectedColour,
+      customColour: finalCustomColour,
+      quantity: qty,
+      unit: cleanUnit,
+      price: parsedPrice,
+      brandName: cleanBrand,
+      dealerName: cleanDealer,
+      ...(idempotencyKey ? { idempotencyKey } : {}),
+      buyDate: parsedBuyDate,
+      transactionType: cleanTxType,
+      billNo: finalBillNo,
+      challanNo: finalChallanNo,
+      user: req.user.username,
+      role: req.user.role,
+      timestamp: new Date(),
+      notes: activityNotes,
+      location: cleanLocation,
+      ragNumber: cleanRag
+    });
+
+    return apiSuccess(res, { ...stockItem.toObject(), id: stockItem.stockId }, `Successfully added ${qty} ${cleanUnit.toUpperCase()} of "${productName}".`);
+
   } catch (e) {
     return apiError(res, e.message, 500);
   } finally {
@@ -1985,53 +1440,36 @@ app.get('/api/stocks/:id/purchases', authenticateToken, async (req, res) => {
     let stock = null;
     let purchases = [];
 
-    if (isMongoConnected) {
-      stock = await Stock.findOne({ shopId, $or: [{ stockId: id }, { productId: id }] }).lean();
-      if (!stock) return apiError(res, "Stock item not found", 404);
+    stock = await Stock.findOne({ shopId, $or: [{ stockId: id }, { productId: id }] }).lean();
+    if (!stock) return apiError(res, "Stock item not found", 404);
 
-      const matchQuery = stock.productId
-        ? { shopId, type: "add", $or: [{ productId: stock.productId }, { itemId: stock.stockId }] }
-        : { shopId, type: "add", itemId: stock.stockId };
+    const matchQuery = stock.productId
+      ? { shopId, type: "add", $or: [{ productId: stock.productId }, { itemId: stock.stockId }] }
+      : { shopId, type: "add", itemId: stock.stockId };
 
-      const docs = await Activity.find(matchQuery).sort({ buyDate: -1, timestamp: -1 }).lean();
-      purchases = docs.map(doc => ({
-        id: doc.activityId,
-        activityId: doc.activityId,
-        productId: doc.productId || stock.productId || "",
-        itemId: doc.itemId,
-        itemName: doc.itemName,
-        dealerName: doc.dealerName || "",
-        brandName: doc.brandName || "",
-        colour: doc.colour || "N/A",
-        quantity: doc.quantity,
-        unit: doc.unit,
-        price: doc.price,
-        buyDate: doc.buyDate || doc.timestamp,
-        transactionType: doc.transactionType || "",
-        billNo: doc.billNo || "",
-        challanNo: doc.challanNo || "",
-        location: doc.location || "Shop",
-        ragNumber: doc.ragNumber || "",
-        notes: doc.notes || "",
-        user: doc.user,
-        timestamp: doc.timestamp
-      }));
-    } else {
-      const store = loadLocalStore();
-      stock = (store.stocks || []).find(
-        s => s.shopId === shopId && (s.id === id || s.stockId === id || s.productId === id)
-      );
-      if (!stock) return apiError(res, "Stock item not found", 404);
-
-      const sid = stock.stockId || stock.id;
-      purchases = (store.activities || [])
-        .filter(a =>
-          a.shopId === shopId &&
-          a.type === "add" &&
-          ((stock.productId && a.productId === stock.productId) || a.itemId === sid)
-        )
-        .sort((a, b) => new Date(b.buyDate || b.timestamp) - new Date(a.buyDate || a.timestamp));
-    }
+    const docs = await Activity.find(matchQuery).sort({ buyDate: -1, timestamp: -1 }).lean();
+    purchases = docs.map(doc => ({
+      id: doc.activityId,
+      activityId: doc.activityId,
+      productId: doc.productId || stock.productId || "",
+      itemId: doc.itemId,
+      itemName: doc.itemName,
+      dealerName: doc.dealerName || "",
+      brandName: doc.brandName || "",
+      colour: doc.colour || "N/A",
+      quantity: doc.quantity,
+      unit: doc.unit,
+      price: doc.price,
+      buyDate: doc.buyDate || doc.timestamp,
+      transactionType: doc.transactionType || "",
+      billNo: doc.billNo || "",
+      challanNo: doc.challanNo || "",
+      location: doc.location || "Shop",
+      ragNumber: doc.ragNumber || "",
+      notes: doc.notes || "",
+      user: doc.user,
+      timestamp: doc.timestamp
+    }));
 
     const totalPurchasedQty = purchases.reduce((sum, p) => sum + (Number(p.quantity) || 0), 0);
     return apiSuccess(res, {
@@ -2055,57 +1493,34 @@ app.put('/api/stocks/:id', authenticateToken, requireRole("owner", "partner"), a
     const shopId = req.user.shopId;
     const { quantity, unit, price, brandName, colour, location, ragNumber, minStock, lowStockAlertEnabled, lowStockThreshold } = req.body;
 
-    if (isMongoConnected) {
-      const stock = await Stock.findOne({ stockId: id, shopId });
-      if (!stock) return apiError(res, "Stock item not found", 404);
+    const stock = await Stock.findOne({ stockId: id, shopId });
+    if (!stock) return apiError(res, "Stock item not found", 404);
 
-      if (quantity !== undefined) {
-        const q = parseInt(quantity, 10);
-        if (isNaN(q)) return apiError(res, "Invalid quantity", 400);
-        stock.quantity = q;
-      }
-      if (unit) {
-        const u = unit.toLowerCase();
-        if (!ALLOWED_UNITS.includes(u)) return apiError(res, "Invalid unit", 400);
-        stock.unit = u;
-      }
-      if (price !== undefined && price !== null) {
-        const p = parseFloat(price);
-        if (isNaN(p) || p < 0) return apiError(res, "Invalid price", 400);
-        stock.price = p;
-      }
-      if (brandName !== undefined) stock.brandName = brandName.trim();
-      if (colour) stock.colour = colour.trim();
-      if (location) stock.location = location;
-      if (ragNumber !== undefined) stock.ragNumber = ragNumber;
-      if (minStock !== undefined) stock.minStock = parseInt(minStock, 10);
-      if (lowStockAlertEnabled !== undefined) stock.lowStockAlertEnabled = lowStockAlertEnabled === true || lowStockAlertEnabled === "true";
-      if (lowStockThreshold !== undefined) stock.lowStockThreshold = parseInt(lowStockThreshold, 10);
-
-      await stock.save();
-      return apiSuccess(res, { ...stock.toObject(), id: stock.stockId }, "Stock updated successfully");
-    } else {
-      const store = loadLocalStore();
-      const idx = store.stocks.findIndex(s => (s.id === id || s.stockId === id) && s.shopId === shopId);
-      if (idx === -1) return apiError(res, "Stock item not found", 404);
-
-      const s = store.stocks[idx];
-      if (quantity !== undefined) s.quantity = parseInt(quantity, 10);
-      if (unit) s.unit = unit.toLowerCase();
-      if (price !== undefined) s.price = parseFloat(price);
-      if (brandName !== undefined) s.brandName = brandName;
-      if (colour) s.colour = colour;
-      if (location) s.location = location;
-      if (ragNumber !== undefined) s.ragNumber = ragNumber;
-      if (minStock !== undefined) s.minStock = parseInt(minStock, 10);
-      if (lowStockAlertEnabled !== undefined) s.lowStockAlertEnabled = lowStockAlertEnabled === true || lowStockAlertEnabled === "true";
-      if (lowStockThreshold !== undefined) s.lowStockThreshold = parseInt(lowStockThreshold, 10);
-      s.updatedAt = new Date().toISOString();
-      s.updatedAt = new Date().toISOString();
-
-      saveLocalStore(store);
-      return apiSuccess(res, s, "Stock updated successfully");
+    if (quantity !== undefined) {
+      const q = parseInt(quantity, 10);
+      if (isNaN(q)) return apiError(res, "Invalid quantity", 400);
+      stock.quantity = q;
     }
+    if (unit) {
+      const u = unit.toLowerCase();
+      if (!ALLOWED_UNITS.includes(u)) return apiError(res, "Invalid unit", 400);
+      stock.unit = u;
+    }
+    if (price !== undefined && price !== null) {
+      const p = parseFloat(price);
+      if (isNaN(p) || p < 0) return apiError(res, "Invalid price", 400);
+      stock.price = p;
+    }
+    if (brandName !== undefined) stock.brandName = brandName.trim();
+    if (colour) stock.colour = colour.trim();
+    if (location) stock.location = location;
+    if (ragNumber !== undefined) stock.ragNumber = ragNumber;
+    if (minStock !== undefined) stock.minStock = parseInt(minStock, 10);
+    if (lowStockAlertEnabled !== undefined) stock.lowStockAlertEnabled = lowStockAlertEnabled === true || lowStockAlertEnabled === "true";
+    if (lowStockThreshold !== undefined) stock.lowStockThreshold = parseInt(lowStockThreshold, 10);
+
+    await stock.save();
+    return apiSuccess(res, { ...stock.toObject(), id: stock.stockId }, "Stock updated successfully");
   } catch (e) {
     return apiError(res, e.message, 500);
   }
@@ -2117,59 +1532,29 @@ app.delete('/api/stocks/:id', authenticateToken, requireRole("owner", "partner")
     const { id } = req.params;
     const shopId = req.user.shopId;
 
-    if (isMongoConnected) {
-      const stock = await Stock.findOneAndDelete({ stockId: id, shopId });
-      if (!stock) return apiError(res, "Stock item not found", 404);
+    const stock = await Stock.findOneAndDelete({ stockId: id, shopId });
+    if (!stock) return apiError(res, "Stock item not found", 404);
 
-      // Log activity
-      await Activity.create({
-        activityId: "act_" + Date.now(),
-        shopId,
-        type: "delete",
-        productId: stock.productId,
-        itemId: stock.stockId,
-        itemName: stock.name,
-        category: stock.category,
-        colour: stock.colour,
-        quantity: stock.quantity,
-        unit: stock.unit,
-        price: stock.price,
-        user: req.user.username,
-        role: req.user.role,
-        timestamp: new Date(),
-        notes: `Deleted catalog product "${stock.name}"`
-      });
+    // Log activity
+    await Activity.create({
+      activityId: "act_" + Date.now(),
+      shopId,
+      type: "delete",
+      productId: stock.productId,
+      itemId: stock.stockId,
+      itemName: stock.name,
+      category: stock.category,
+      colour: stock.colour,
+      quantity: stock.quantity,
+      unit: stock.unit,
+      price: stock.price,
+      user: req.user.username,
+      role: req.user.role,
+      timestamp: new Date(),
+      notes: `Deleted catalog product "${stock.name}"`
+    });
 
-      return apiSuccess(res, null, `Product "${stock.name}" deleted`);
-    } else {
-      const store = loadLocalStore();
-      const idx = store.stocks.findIndex(s => (s.id === id || s.stockId === id) && s.shopId === shopId);
-      if (idx === -1) return apiError(res, "Stock item not found", 404);
-
-      const item = store.stocks[idx];
-      store.stocks.splice(idx, 1);
-
-      store.activities.unshift({
-        id: "act_" + Date.now(),
-        activityId: "act_" + Date.now(),
-        shopId,
-        type: "delete",
-        productId: item.productId,
-        itemId: item.id,
-        itemName: item.name,
-        category: item.category,
-        colour: item.colour,
-        quantity: item.quantity,
-        unit: item.unit,
-        user: req.user.username,
-        role: req.user.role,
-        timestamp: new Date().toISOString(),
-        notes: `Deleted catalog product "${item.name}"`
-      });
-
-      saveLocalStore(store);
-      return apiSuccess(res, null, `Product "${item.name}" deleted`);
-    }
+    return apiSuccess(res, null, `Product "${stock.name}" deleted`);
   } catch (e) {
     return apiError(res, e.message, 500);
   }
@@ -2220,85 +1605,46 @@ app.post('/api/stocks/:id/sell', authenticateToken, async (req, res) => {
       if (!isNaN(d.getTime())) parsedSaleDate = d;
     }
 
-    if (isMongoConnected) {
-      // Atomic Update: decrements quantity (allowing negative stock)
-      const stock = await Stock.findOneAndUpdate(
-        { stockId: id, shopId },
-        { $inc: { quantity: -sellQty } },
-        { new: true }
-      );
+    // Atomic Update: decrements quantity (allowing negative stock)
+    const stock = await Stock.findOneAndUpdate(
+      { stockId: id, shopId },
+      { $inc: { quantity: -sellQty } },
+      { new: true }
+    );
 
-      if (!stock) {
-        return apiError(res, "Stock item not found", 404);
-      }
-
-      // Record Activity Log
-      const activityNotes = notes && notes.trim() ? notes.trim() : "Counter sale";
-      await Activity.create({
-        activityId: "act_" + Date.now(),
-        shopId,
-        type: "sell",
-        productId: stock.productId,
-        itemId: stock.stockId,
-        itemName: stock.name,
-        category: stock.category,
-        colour: stock.colour,
-        customColour: stock.customColour,
-        quantity: sellQty,
-        unit: stock.unit,
-        price: parsedPrice !== null ? parsedPrice : stock.price,
-        brandName: brandName ? brandName.trim() : stock.brandName,
-        saleDate: parsedSaleDate,
-        transactionType: cleanTxType,
-        billNo: finalBillNo,
-        challanNo: finalChallanNo,
-        user: req.user.username,
-        role: req.user.role,
-        timestamp: parsedSaleDate,
-        notes: activityNotes,
-        location: stock.location,
-        ragNumber: stock.ragNumber
-      });
-
-      return apiSuccess(res, { ...stock.toObject(), id: stock.stockId }, `Sold ${sellQty} ${stock.unit} of "${stock.name}"`);
-    } else {
-      const store = loadLocalStore();
-      const stock = store.stocks.find(s => (s.id === id || s.stockId === id) && s.shopId === shopId);
-      if (!stock) return apiError(res, "Stock item not found", 404);
-
-      stock.quantity -= sellQty;
-      const activityNotes = notes && notes.trim() ? notes.trim() : "Counter sale";
-
-      store.activities.unshift({
-        id: "act_" + Date.now(),
-        activityId: "act_" + Date.now(),
-        shopId,
-        type: "sell",
-        productId: stock.productId,
-        itemId: stock.id,
-        itemName: stock.name,
-        category: stock.category,
-        colour: stock.colour,
-        customColour: stock.customColour,
-        quantity: sellQty,
-        unit: stock.unit,
-        price: parsedPrice !== null ? parsedPrice : stock.price,
-        brandName: brandName ? brandName.trim() : stock.brandName,
-        saleDate: parsedSaleDate.toISOString(),
-        transactionType: cleanTxType,
-        billNo: finalBillNo,
-        challanNo: finalChallanNo,
-        user: req.user.username,
-        role: req.user.role,
-        timestamp: parsedSaleDate.toISOString(),
-        notes: activityNotes,
-        location: stock.location,
-        ragNumber: stock.ragNumber
-      });
-
-      saveLocalStore(store);
-      return apiSuccess(res, stock, `Sold ${sellQty} ${stock.unit} of "${stock.name}"`);
+    if (!stock) {
+      return apiError(res, "Stock item not found", 404);
     }
+
+    // Record Activity Log
+    const activityNotes = notes && notes.trim() ? notes.trim() : "Counter sale";
+    await Activity.create({
+      activityId: "act_" + Date.now(),
+      shopId,
+      type: "sell",
+      productId: stock.productId,
+      itemId: stock.stockId,
+      itemName: stock.name,
+      category: stock.category,
+      colour: stock.colour,
+      customColour: stock.customColour,
+      quantity: sellQty,
+      unit: stock.unit,
+      price: parsedPrice !== null ? parsedPrice : stock.price,
+      brandName: brandName ? brandName.trim() : stock.brandName,
+      saleDate: parsedSaleDate,
+      transactionType: cleanTxType,
+      billNo: finalBillNo,
+      challanNo: finalChallanNo,
+      user: req.user.username,
+      role: req.user.role,
+      timestamp: parsedSaleDate,
+      notes: activityNotes,
+      location: stock.location,
+      ragNumber: stock.ragNumber
+    });
+
+    return apiSuccess(res, { ...stock.toObject(), id: stock.stockId }, `Sold ${sellQty} ${stock.unit} of "${stock.name}"`);
   } catch (e) {
     return apiError(res, e.message, 500);
   }
@@ -2316,77 +1662,40 @@ app.post('/api/stocks/:id/defective', authenticateToken, async (req, res) => {
       return apiError(res, "Defective quantity must be greater than 0", 400);
     }
 
-    if (isMongoConnected) {
-      const stock = await Stock.findOneAndUpdate(
-        { stockId: id, shopId, quantity: { $gte: defQty } },
-        { $inc: { quantity: -defQty } },
-        { new: true }
-      );
+    const stock = await Stock.findOneAndUpdate(
+      { stockId: id, shopId, quantity: { $gte: defQty } },
+      { $inc: { quantity: -defQty } },
+      { new: true }
+    );
 
-      if (!stock) {
-        const checkStock = await Stock.findOne({ stockId: id, shopId });
-        if (!checkStock) return apiError(res, "Stock item not found", 404);
-        return apiError(res, `Defective quantity cannot exceed available stock (${checkStock.quantity} ${checkStock.unit.toUpperCase()})`, 400);
-      }
-
-      const activityNotes = notes && notes.trim() ? notes.trim() : "Reported defective/damaged stock";
-      await Activity.create({
-        activityId: "act_" + Date.now(),
-        shopId,
-        type: "damage",
-        productId: stock.productId,
-        itemId: stock.stockId,
-        itemName: stock.name,
-        category: stock.category,
-        colour: stock.colour,
-        quantity: defQty,
-        unit: stock.unit,
-        price: stock.price,
-        user: req.user.username,
-        role: req.user.role,
-        timestamp: new Date(),
-        notes: activityNotes,
-        location: stock.location,
-        ragNumber: stock.ragNumber
-      });
-
-      return apiSuccess(res, { ...stock.toObject(), id: stock.stockId }, `Logged ${defQty} defective ${stock.unit} for "${stock.name}"`);
-    } else {
-      const store = loadLocalStore();
-      const stock = store.stocks.find(s => (s.id === id || s.stockId === id) && s.shopId === shopId);
-      if (!stock) return apiError(res, "Stock item not found", 404);
-
-      if (stock.quantity < defQty) {
-        return apiError(res, `Defective quantity cannot exceed available stock (${stock.quantity} ${stock.unit})`, 400);
-      }
-
-      stock.quantity -= defQty;
-      const activityNotes = notes && notes.trim() ? notes.trim() : "Reported defective/damaged stock";
-
-      store.activities.unshift({
-        id: "act_" + Date.now(),
-        activityId: "act_" + Date.now(),
-        shopId,
-        type: "damage",
-        productId: stock.productId,
-        itemId: stock.id,
-        itemName: stock.name,
-        category: stock.category,
-        colour: stock.colour,
-        quantity: defQty,
-        unit: stock.unit,
-        price: stock.price,
-        user: req.user.username,
-        role: req.user.role,
-        timestamp: new Date().toISOString(),
-        notes: activityNotes,
-        location: stock.location,
-        ragNumber: stock.ragNumber
-      });
-
-      saveLocalStore(store);
-      return apiSuccess(res, stock, `Logged ${defQty} defective ${stock.unit} for "${stock.name}"`);
+    if (!stock) {
+      const checkStock = await Stock.findOne({ stockId: id, shopId });
+      if (!checkStock) return apiError(res, "Stock item not found", 404);
+      return apiError(res, `Defective quantity cannot exceed available stock (${checkStock.quantity} ${checkStock.unit.toUpperCase()})`, 400);
     }
+
+    const activityNotes = notes && notes.trim() ? notes.trim() : "Reported defective/damaged stock";
+    await Activity.create({
+      activityId: "act_" + Date.now(),
+      shopId,
+      type: "damage",
+      productId: stock.productId,
+      itemId: stock.stockId,
+      itemName: stock.name,
+      category: stock.category,
+      colour: stock.colour,
+      quantity: defQty,
+      unit: stock.unit,
+      price: stock.price,
+      user: req.user.username,
+      role: req.user.role,
+      timestamp: new Date(),
+      notes: activityNotes,
+      location: stock.location,
+      ragNumber: stock.ragNumber
+    });
+
+    return apiSuccess(res, { ...stock.toObject(), id: stock.stockId }, `Logged ${defQty} defective ${stock.unit} for "${stock.name}"`);
   } catch (e) {
     return apiError(res, e.message, 500);
   }
@@ -2433,63 +1742,41 @@ app.get('/api/activities', authenticateToken, async (req, res) => {
 
     let activities = [];
 
-    if (isMongoConnected) {
-      if (dateFilterStart && dateFilterEnd) {
-        query.timestamp = { $gte: dateFilterStart, $lte: dateFilterEnd };
-      }
-
-      const sortDir = sort === "asc" ? 1 : -1;
-      activities = await Activity.find(query).sort({ timestamp: sortDir }).limit(500);
-
-      activities = activities.map(doc => ({
-        id: doc.activityId,
-        activityId: doc.activityId,
-        shopId: doc.shopId,
-        type: doc.type,
-        productId: doc.productId || "",
-        itemId: doc.itemId,
-        itemName: doc.itemName,
-        category: doc.category || "",
-        colour: doc.colour,
-        customColour: doc.customColour || "",
-        quantity: doc.quantity,
-        unit: doc.unit,
-        price: doc.price,
-        brandName: doc.brandName || "",
-        dealerName: doc.dealerName || "",
-        buyDate: doc.buyDate,
-        saleDate: doc.saleDate,
-        transactionType: doc.transactionType || "",
-        billNo: doc.billNo || "",
-        challanNo: doc.challanNo || "",
-        user: doc.user,
-        role: doc.role || "owner",
-        timestamp: doc.timestamp,
-        notes: doc.notes,
-        location: doc.location,
-        ragNumber: doc.ragNumber
-      }));
-    } else {
-      const store = loadLocalStore();
-      activities = store.activities.filter(a => a.shopId === shopId);
-
-      if (type && type !== "all") {
-        activities = activities.filter(a => a.type === type);
-      }
-
-      if (dateFilterStart && dateFilterEnd) {
-        activities = activities.filter(a => {
-          const t = new Date(a.timestamp).getTime();
-          return t >= dateFilterStart.getTime() && t <= dateFilterEnd.getTime();
-        });
-      }
-
-      activities.sort((a, b) => {
-        const tA = new Date(a.timestamp).getTime();
-        const tB = new Date(b.timestamp).getTime();
-        return sort === "asc" ? tA - tB : tB - tA;
-      });
+    if (dateFilterStart && dateFilterEnd) {
+      query.timestamp = { $gte: dateFilterStart, $lte: dateFilterEnd };
     }
+
+    const sortDir = sort === "asc" ? 1 : -1;
+    activities = await Activity.find(query).sort({ timestamp: sortDir }).limit(500);
+
+    activities = activities.map(doc => ({
+      id: doc.activityId,
+      activityId: doc.activityId,
+      shopId: doc.shopId,
+      type: doc.type,
+      productId: doc.productId || "",
+      itemId: doc.itemId,
+      itemName: doc.itemName,
+      category: doc.category || "",
+      colour: doc.colour,
+      customColour: doc.customColour || "",
+      quantity: doc.quantity,
+      unit: doc.unit,
+      price: doc.price,
+      brandName: doc.brandName || "",
+      dealerName: doc.dealerName || "",
+      buyDate: doc.buyDate,
+      saleDate: doc.saleDate,
+      transactionType: doc.transactionType || "",
+      billNo: doc.billNo || "",
+      challanNo: doc.challanNo || "",
+      user: doc.user,
+      role: doc.role || "owner",
+      timestamp: doc.timestamp,
+      notes: doc.notes,
+      location: doc.location,
+      ragNumber: doc.ragNumber
+    }));
 
     if (search && search.trim()) {
       const q = search.trim().toLowerCase();

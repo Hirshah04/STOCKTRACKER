@@ -1,4 +1,5 @@
 const http = require('http');
+process.env.ALLOW_LOCAL_FALLBACK = 'true';
 const { consolidateLocalStore } = require('../scripts/consolidate_duplicates');
 
 function request(port, reqPath, method = 'GET', body = null, token = null) {

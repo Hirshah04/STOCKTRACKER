@@ -1,6 +1,7 @@
 const http = require('http');
 const path = require('path');
 const fs = require('fs');
+process.env.ALLOW_LOCAL_FALLBACK = 'true';
 
 function request(serverPort, path, method = 'GET', body = null, token = null) {
   return new Promise((resolve, reject) => {
