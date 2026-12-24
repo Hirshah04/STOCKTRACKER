@@ -1,8 +1,10 @@
 # Dependencies
 node_modules/
 
-# Environment variables (Database passwords)
+# Environment variables (Database passwords & secrets)
 .env
+.env.*
+!.env.example
 
 # Local fallback store
 data_fallback.json

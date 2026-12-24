@@ -19,7 +19,7 @@ import { Boxes, Plus, X, Tag, PackagePlus } from 'lucide-react';
 import './AddProduct.css';
 
 export function AddProduct() {
-  const { isOwner } = useAuth();
+  const { canManageStock } = useAuth();
   const { showToast } = useToast();
 
   const [products, setProducts] = useState([]);
@@ -56,7 +56,7 @@ export function AddProduct() {
       return;
     }
 
-    if (!isOwner) {
+    if (!canManageStock) {
       showToast('Forbidden: Staff accounts are not authorized to create products.', 'danger');
       return;
     }
@@ -131,7 +131,7 @@ export function AddProduct() {
           </p>
         </div>
 
-        {isOwner && (
+        {canManageStock && (
           <div className="page-actions">
             <button
               type="button"

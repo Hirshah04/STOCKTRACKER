@@ -20,7 +20,12 @@ export function exportInventoryToCSV(inventory = []) {
 
   const escapeCSV = (value) => {
     if (value === null || value === undefined) return '""';
-    const str = String(value).replace(/"/g, '""');
+    let str = String(value);
+    // Neutralize CSV formula injection (Excel/Sheets)
+    if (/^[=+\-@\t\r]/.test(str)) {
+      str = `'${str}`;
+    }
+    str = str.replace(/"/g, '""');
     return `"${str}"`;
   };
 

@@ -19,7 +19,7 @@ import { Store, User, UserPlus, Users, Trash2, Check, Shield, UserCheck, KeyRoun
 import './Profile.css';
 
 export function Profile() {
-  const { user, shopInfo, updateShopInfoState, updateUserState, isOwner } = useAuth();
+  const { user, shopInfo, updateShopInfoState, updateUserState, isOwner, logout } = useAuth();
   const { showToast } = useToast();
 
   // Shop Details State
@@ -51,6 +51,12 @@ export function Profile() {
   const [deleteTarget, setDeleteTarget] = useState(null); // { id, name, email }
   const [deletingUser, setDeletingUser] = useState(false);
 
+  // Privacy / Self-Service Data Export & Account Deletion
+  const [exportingData, setExportingData] = useState(false);
+  const [deleteAccountPassword, setDeleteAccountPassword] = useState('');
+  const [deleteAccountPhrase, setDeleteAccountPhrase] = useState('');
+  const [deletingSelf, setDeletingSelf] = useState(false);
+
   useEffect(() => {
     if (shopInfo) {
       setShopName(shopInfo.name || '');
@@ -70,11 +76,7 @@ export function Profile() {
   const loadUsers = async () => {
     if (!isOwner) return;
     try {
-      setLoadingUsers(true);
-      console.log('[Profile] Loading team accounts list (Owner privilege)...');
-      const res = await authService.getUsers();
-      console.log('[Profile] Team accounts loaded:', (res.data || []).length);
-      setUsersList(res.data || []);
+      setLoadingUsers(true);      const res = await authService.getUsers();      setUsersList(res.data || []);
     } catch (err) {
       console.warn('Could not load team accounts:', err);
     } finally {
@@ -99,9 +101,7 @@ export function Profile() {
       return;
     }
 
-    setSavingShop(true);
-    console.log('[Profile] Saving shop profile updates for shopId:', user.shopId);
-    try {
+    setSavingShop(true);    try {
       const res = await authService.updateShop(user.shopId, {
         name: shopName.trim(),
         phone: shopPhone.trim(),
@@ -149,8 +149,8 @@ export function Profile() {
         showToast('Please enter your current password to set a new password.', 'warning');
         return;
       }
-      if (newPassword.length < 6) {
-        showToast('New password must be at least 6 characters long.', 'warning');
+      if (newPassword.length < 8) {
+        showToast('New password must be at least 8 characters long.', 'warning');
         return;
       }
       if (newPassword !== confirmPassword) {
@@ -159,9 +159,7 @@ export function Profile() {
       }
     }
 
-    setSavingPersonal(true);
-    console.log('[Profile] Saving personal account updates in database...');
-    try {
+    setSavingPersonal(true);    try {
       const payload = {
         name: personalName.trim(),
         email: cleanEmail,
@@ -193,9 +191,7 @@ export function Profile() {
 
   // Create Partner or Staff Account in Database
   const handleCreateAccount = async (e) => {
-    e.preventDefault();
-    console.log('[Profile] Creating new team account:', { role: accountType, name: fullName.trim(), email: accountEmail.trim() });
-    const cleanName = fullName.trim();
+    e.preventDefault();    const cleanName = fullName.trim();
     const cleanEmail = accountEmail.trim().toLowerCase();
     const cleanPhone = contactNumber.trim();
     const cleanPassword = accountPassword;
@@ -215,8 +211,8 @@ export function Profile() {
       return;
     }
 
-    if (cleanPassword.length < 4) {
-      showToast('Password must be at least 4 characters long.', 'warning');
+    if (cleanPassword.length < 8) {
+      showToast('Password must be at least 8 characters long.', 'warning');
       return;
     }
 
@@ -256,6 +252,45 @@ export function Profile() {
       showToast('Failed to remove account: ' + err.message, 'danger');
     } finally {
       setDeletingUser(false);
+    }
+  };
+
+  const handleExportMyData = async () => {
+    setExportingData(true);
+    try {
+      const res = await authService.exportData();
+      const blob = new Blob([JSON.stringify(res.data, null, 2)], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `stocktracker_data_export_${new Date().toISOString().split('T')[0]}.json`;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+      showToast('Account data exported successfully.', 'success');
+    } catch (err) {
+      showToast(err.message || 'Failed to export data.', 'danger');
+    } finally {
+      setExportingData(false);
+    }
+  };
+
+  const handleDeleteOwnAccount = async (e) => {
+    e.preventDefault();
+    if (!deleteAccountPassword) {
+      showToast('Current password is required.', 'warning');
+      return;
+    }
+    setDeletingSelf(true);
+    try {
+      const res = await authService.deleteAccount(deleteAccountPassword, isOwner ? deleteAccountPhrase : undefined);
+      showToast(res.message || 'Account deleted.', 'info');
+      logout();
+    } catch (err) {
+      showToast(err.message || 'Failed to delete account.', 'danger');
+    } finally {
+      setDeletingSelf(false);
     }
   };
 
@@ -658,6 +693,57 @@ export function Profile() {
             </div>
           </div>
         )}
+
+        {/* Privacy, Data Export & Account Deletion */}
+        <div className="profile-card">
+          <div className="profile-card-header">
+            <div>
+              <h3 className="card-title">Privacy & Account Data</h3>
+              <p className="card-subtitle">Export your shop/account data or permanently delete your account.</p>
+            </div>
+          </div>
+
+          <div style={{ marginBottom: 20 }}>
+            <button
+              type="button"
+              className="btn btn-outline"
+              onClick={handleExportMyData}
+              disabled={exportingData}
+            >
+              {exportingData ? 'Exporting...' : 'Export My Data (JSON)'}
+            </button>
+          </div>
+
+          <form onSubmit={handleDeleteOwnAccount} style={{ borderTop: '1px solid var(--border-color)', paddingTop: 16 }}>
+            <div className="form-group">
+              <label>Current Password (to confirm deletion)*</label>
+              <input
+                type="password"
+                value={deleteAccountPassword}
+                onChange={(e) => setDeleteAccountPassword(e.target.value)}
+                placeholder="Enter current password"
+                className="form-control"
+                required
+              />
+            </div>
+            {isOwner && (
+              <div className="form-group">
+                <label>Type <code>DELETE_MY_SHOP</code> to confirm permanent shop deletion*</label>
+                <input
+                  type="text"
+                  value={deleteAccountPhrase}
+                  onChange={(e) => setDeleteAccountPhrase(e.target.value)}
+                  placeholder="DELETE_MY_SHOP"
+                  className="form-control"
+                  required
+                />
+              </div>
+            )}
+            <button type="submit" className="btn btn-danger" disabled={deletingSelf}>
+              {deletingSelf ? 'Deleting...' : (isOwner ? 'Delete Shop & All Data' : 'Delete My Account')}
+            </button>
+          </form>
+        </div>
       </div>
 
       {/* Delete User Confirmation Modal */}

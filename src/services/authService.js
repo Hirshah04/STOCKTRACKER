@@ -7,8 +7,7 @@ export const authService = {
       method: 'POST',
       body: { email, password }
     });
-    if (res.data?.token) {
-      localStorage.setItem('stocktaker_token', res.data.token);
+    if (res.data?.user) {
       localStorage.setItem('stocktaker_session', JSON.stringify(res.data.user));
     }
     return res;
@@ -20,23 +19,20 @@ export const authService = {
       method: 'POST',
       body: registrationData
     });
-    if (res.data?.token) {
-      localStorage.setItem('stocktaker_token', res.data.token);
+    if (res.data?.user) {
       localStorage.setItem('stocktaker_session', JSON.stringify(res.data.user));
     }
     return res;
   },
 
   logout() {
-    const token = localStorage.getItem('stocktaker_token');
     localStorage.removeItem('stocktaker_token');
     localStorage.removeItem('stocktaker_session');
-    if (token) {
-      fetch('/api/auth/logout', {
-        method: 'POST',
-        headers: { Authorization: `Bearer ${token}` }
-      }).catch(() => {});
-    }
+    fetch('/api/auth/logout', {
+      method: 'POST',
+      credentials: 'include',
+      headers: { 'X-Requested-With': 'Stocktracker' }
+    }).catch(() => {});
   },
 
   getCurrentUser() {
@@ -45,7 +41,7 @@ export const authService = {
   },
 
   getToken() {
-    return localStorage.getItem('stocktaker_token');
+    return null;
   },
 
   // Password Reset APIs
@@ -75,8 +71,7 @@ export const authService = {
       method: 'POST',
       body: { email }
     });
-    if (res.data?.token) {
-      localStorage.setItem('stocktaker_token', res.data.token);
+    if (res.data?.user) {
       localStorage.setItem('stocktaker_session', JSON.stringify(res.data.user));
     }
     return res;
@@ -84,6 +79,17 @@ export const authService = {
 
   async getMe() {
     return apiRequest('/api/auth/me');
+  },
+
+  async exportData() {
+    return apiRequest('/api/auth/export-data');
+  },
+
+  async deleteAccount(currentPassword, confirmPhrase) {
+    return apiRequest('/api/auth/account', {
+      method: 'DELETE',
+      body: { currentPassword, confirmPhrase }
+    });
   },
 
   async getShop(shopId) {
@@ -95,8 +101,7 @@ export const authService = {
       method: 'PUT',
       body: profileData
     });
-    if (res.data?.token) {
-      localStorage.setItem('stocktaker_token', res.data.token);
+    if (res.data?.user) {
       localStorage.setItem('stocktaker_session', JSON.stringify(res.data.user));
     }
     return res;

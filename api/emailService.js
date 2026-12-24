@@ -51,7 +51,7 @@ function getTransporter() {
         secure,
         auth: { user, pass },
         tls: {
-          rejectUnauthorized: process.env.NODE_ENV === 'production'
+          rejectUnauthorized: true
         }
       });
     }
@@ -165,7 +165,6 @@ Stock Tracker Security Team`;
 
   if (transporter) {
     try {
-      console.log(`[EmailService] Attempting to deliver email to ${toEmail} via SMTP...`);
       const info = await transporter.sendMail({
         from: fromAddress,
         to: toEmail,
@@ -173,22 +172,19 @@ Stock Tracker Security Team`;
         text: textBody,
         html: htmlBody
       });
-      console.log(`[EmailService] SUCCESS: OTP email dispatched to ${toEmail}. Message ID: ${info.messageId}`);
       return { success: true, messageId: info.messageId };
     } catch (err) {
-      console.error(`[EmailService] ERROR delivering email to ${toEmail}:`, err.message);
-      console.error(`[EmailService] Error details: code=${err.code}, response=${err.response}`);
-      console.log(`============================================================`);
-      console.log(`[EmailService DEV FALLBACK] OTP CODE FOR ${toEmail}: ${otp}`);
-      console.log(`============================================================`);
-      return { success: true, simulated: true, note: "Delivered via fallback due to SMTP error", error: err.message };
+      console.error(`[EmailService] ERROR delivering email (code=${err.code || 'UNKNOWN'}):`, err.message);
+      if (process.env.NODE_ENV === 'production') {
+        throw new Error('Unable to send verification email. Please try again later.');
+      }
+      return { success: false, simulated: false, error: err.message };
     }
   } else {
-    // Development / Local mode without SMTP credentials
-    console.log(`============================================================`);
-    console.log(`[EmailService (DEV MODE - NO SMTP)] OTP CODE FOR ${toEmail}: ${otp}`);
-    console.log(`Valid for ${expiryMinutes} minutes. Set SMTP_USER & SMTP_PASS in .env for live emails.`);
-    console.log(`============================================================`);
+    if (process.env.NODE_ENV === 'production') {
+      throw new Error('Email service is not configured in production.');
+    }
+    console.warn('[EmailService] SMTP not configured; OTP email skipped in non-production mode.');
     return { success: true, simulated: true };
   }
 }

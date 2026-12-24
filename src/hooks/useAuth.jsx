@@ -49,7 +49,7 @@ export function AuthProvider({ children }) {
 
   // Periodic and on-focus session validity check to detect revocation promptly
   useEffect(() => {
-    if (!token || !user) return;
+    if (!user) return;
 
     const checkSessionValidity = async () => {
       if (!userRef.current) return;
@@ -133,13 +133,9 @@ export function AuthProvider({ children }) {
     sessionStorage.removeItem('stocktaker_auth_notice');
   };
 
-  const updateUserState = (updatedUser, newToken) => {
+  const updateUserState = (updatedUser) => {
     setUser(updatedUser);
     localStorage.setItem('stocktaker_session', JSON.stringify(updatedUser));
-    if (newToken) {
-      setToken(newToken);
-      localStorage.setItem('stocktaker_token', newToken);
-    }
   };
 
   const updateShopInfoState = (updated) => {

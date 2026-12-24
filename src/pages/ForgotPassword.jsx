@@ -32,15 +32,6 @@ export function ForgotPassword({ onBackToLogin }) {
   const [resendCooldown, setResendCooldown] = useState(0);
   const [otpExpiresIn, setOtpExpiresIn] = useState(300); // 5 minutes in seconds
 
-  // Lifecycle debug logging (after state variables are initialized)
-  useEffect(() => {
-    console.log('[ForgotPassword] Page mounted. Initial step:', step);
-  }, []);
-
-  useEffect(() => {
-    console.log('[ForgotPassword] Active recovery step transitioned to:', step);
-  }, [step]);
-
   // Timer intervals
   useEffect(() => {
     let timer;

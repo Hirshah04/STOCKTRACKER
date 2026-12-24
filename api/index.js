@@ -1,5 +1,8 @@
 const express = require('express');
 const cors = require('cors');
+const helmet = require('helmet');
+const { rateLimit } = require('express-rate-limit');
+const cookieParser = require('cookie-parser');
 const mongoose = require('mongoose');
 const fs = require('fs');
 const path = require('path');
@@ -17,21 +20,80 @@ const Shop = require('./models/Shop');
 const User = require('./models/User');
 const Product = require('./models/Product');
 
+mongoose.set('sanitizeFilter', true);
+
 const app = express();
-app.use(cors());
+app.set('trust proxy', 1);
+
+app.use(helmet({
+  contentSecurityPolicy: {
+    directives: {
+      defaultSrc: ["'self'"],
+      scriptSrc: ["'self'"],
+      styleSrc: ["'self'", "'unsafe-inline'"],
+      imgSrc: ["'self'", "data:", "blob:"],
+      connectSrc: ["'self'"],
+      frameAncestors: ["'none'"]
+    }
+  }
+}));
+
+const allowedOrigins = (process.env.ALLOWED_ORIGINS || '')
+  .split(',')
+  .map(s => s.trim())
+  .filter(Boolean);
+
+app.use(cors({
+  origin: (origin, callback) => {
+    if (!origin) return callback(null, true);
+    if (allowedOrigins.includes(origin)) return callback(null, true);
+    if (allowedOrigins.length === 0 && /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(origin)) {
+      return callback(null, true);
+    }
+    return callback(new Error('CORS policy: Origin not allowed'), false);
+  },
+  credentials: true
+}));
+
+app.use(cookieParser());
 app.use(express.json({ limit: '10mb' }));
 
-// Serve static web app assets when running standalone server locally
+// Global input sanitization against NoSQL $-operators and prototype pollution
+function sanitizeObject(obj) {
+  if (!obj || typeof obj !== 'object') return obj;
+  if (Array.isArray(obj)) return obj.map(sanitizeObject);
+  const clean = {};
+  for (const [k, v] of Object.entries(obj)) {
+    if (k.startsWith('$') || k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
+    clean[k] = sanitizeObject(v);
+  }
+  return clean;
+}
+
+app.use((req, res, next) => {
+  if (req.body && typeof req.body === 'object') req.body = sanitizeObject(req.body);
+  if (req.query && typeof req.query === 'object') req.query = sanitizeObject(req.query);
+  next();
+});
+
+// Serve only built production assets (never expose project root)
 const distPath = path.join(__dirname, '../dist');
 if (fs.existsSync(distPath)) {
   app.use(express.static(distPath));
-} else {
-  app.use(express.static(path.join(__dirname, '../')));
 }
 
 // Database connection (MongoDB Only - No JSON File Storage)
-const MONGODB_URI = process.env.MONGODB_URI || process.env.DATABASE_URL || process.env.MONGODB_URI_MONGODB_URI;
-const JWT_SECRET = process.env.JWT_SECRET || 'stocktracker_jwt_secret_key_2026_super_secure';
+const JWT_SECRET = process.env.JWT_SECRET;
+if (!JWT_SECRET && process.env.NODE_ENV === 'production') {
+  throw new Error('FATAL: JWT_SECRET environment variable must be set in production.');
+}
+function getJwtSecret() {
+  const secret = process.env.JWT_SECRET || JWT_SECRET;
+  if (!secret) {
+    throw new Error('JWT_SECRET environment variable is not configured.');
+  }
+  return secret;
+}
 let isMongoConnected = false;
 
 let lastMongoError = null;
@@ -80,34 +142,89 @@ app.use(async (req, res, next) => {
   next();
 });
 
-// Helper response formatting
+// Helper response formatting (never leak internal DB errors)
 function apiSuccess(res, data, message = "") {
-  return res.json({ 
-    success: true, 
-    data, 
-    message, 
-    dbMode: isMongoConnected ? "mongodb" : "disconnected",
-    dbError: lastMongoError
+  return res.json({
+    success: true,
+    data,
+    message,
+    dbMode: isMongoConnected ? "mongodb" : "disconnected"
   });
 }
 
 function apiError(res, message = "An error occurred", code = 400) {
-  return res.status(code).json({ success: false, message, dbMode: isMongoConnected ? "mongodb" : "disconnected" });
+  return res.status(code).json({
+    success: false,
+    message,
+    dbMode: isMongoConnected ? "mongodb" : "disconnected"
+  });
 }
+
+const AUTH_COOKIE_NAME = 'stocktaker_auth';
+
+function setAuthCookie(res, token) {
+  res.cookie(AUTH_COOKIE_NAME, token, {
+    httpOnly: true,
+    secure: process.env.NODE_ENV === 'production',
+    sameSite: 'strict',
+    path: '/',
+    maxAge: 7 * 24 * 60 * 60 * 1000
+  });
+}
+
+function clearAuthCookie(res) {
+  res.clearCookie(AUTH_COOKIE_NAME, {
+    httpOnly: true,
+    secure: process.env.NODE_ENV === 'production',
+    sameSite: 'strict',
+    path: '/'
+  });
+}
+
+const authLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 20,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { success: false, message: 'Too many authentication attempts. Please try again later.' }
+});
+
+const otpLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 10,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { success: false, message: 'Too many OTP requests or attempts. Please try again later.' }
+});
 
 function requireMongoDB(req, res, next) {
   if (req.path === '/status') return next();
   if (!isMongoConnected) {
     return apiError(
       res,
-      `MongoDB is not connected (${lastMongoError || 'MONGODB_URI is not set'}). Please configure MONGODB_URI in .env.`,
+      "Service temporarily unavailable: database is not connected.",
       503
     );
   }
   next();
 }
 
+// CSRF defense for cookie-authenticated state-changing requests
+function csrfProtection(req, res, next) {
+  if (['GET', 'HEAD', 'OPTIONS'].includes(req.method)) return next();
+  const hasCookieAuth = Boolean(req.cookies && req.cookies[AUTH_COOKIE_NAME]);
+  const hasBearer = Boolean(req.headers['authorization']);
+  if (hasCookieAuth && !hasBearer && req.headers['x-requested-with'] !== 'Stocktracker') {
+    return apiError(res, "CSRF validation failed: missing X-Requested-With header.", 403);
+  }
+  next();
+}
+
+app.use('/api/auth/login', authLimiter);
+app.use('/api/auth/register', authLimiter);
+app.use('/api/auth/forgot-password', otpLimiter);
 app.use('/api', requireMongoDB);
+app.use('/api', csrfProtection);
 
 // ================= AUTHENTICATION & AUTHORIZATION MIDDLEWARE =================
 function normalizeEmail(email) {
@@ -121,13 +238,22 @@ function isValidEmail(email) {
 
 async function authenticateToken(req, res, next) {
   const authHeader = req.headers['authorization'];
-  const token = authHeader && authHeader.split(' ')[1];
+  const bearerToken = authHeader && authHeader.split(' ')[1];
+  const cookieToken = req.cookies && req.cookies[AUTH_COOKIE_NAME];
+  const token = cookieToken || bearerToken;
 
   if (!token) {
     return apiError(res, "Access denied. Authentication token required.", 401);
   }
 
-  jwt.verify(token, JWT_SECRET, async (err, decoded) => {
+  let secret;
+  try {
+    secret = getJwtSecret();
+  } catch (err) {
+    return apiError(res, "Server authentication configuration error.", 500);
+  }
+
+  jwt.verify(token, secret, async (err, decoded) => {
     if (err) {
       return apiError(res, "Invalid or expired token.", 401);
     }
@@ -206,14 +332,12 @@ function hashPassword(plainPassword) {
   return bcrypt.hashSync(plainPassword, 10);
 }
 
-function comparePassword(plainPassword, storedHashOrPlain) {
-  if (!storedHashOrPlain) return false;
-  // Check bcrypt hash format ($2a$, $2b$, $2y$)
-  if (storedHashOrPlain.startsWith('$2a$') || storedHashOrPlain.startsWith('$2b$') || storedHashOrPlain.startsWith('$2y$')) {
-    return bcrypt.compareSync(plainPassword, storedHashOrPlain);
+function comparePassword(plainPassword, storedHash) {
+  if (!storedHash || typeof storedHash !== 'string') return false;
+  if (storedHash.startsWith('$2a$') || storedHash.startsWith('$2b$') || storedHash.startsWith('$2y$')) {
+    return bcrypt.compareSync(plainPassword, storedHash);
   }
-  // Fallback for legacy plain text passwords in dev fallback
-  return plainPassword === storedHashOrPlain;
+  return false;
 }
 
 // Allowed units enum validation
@@ -231,14 +355,11 @@ function isFutureDate(dateInput) {
 
 // ================= ROUTES =================
 
-// 1. System Health / Status
+// 1. System Health / Status (never expose internal DB name or errors)
 app.get('/api/status', (req, res) => {
   apiSuccess(res, {
     status: "online",
     dbConnected: isMongoConnected,
-    dbMode: isMongoConnected ? "MongoDB Atlas" : "Local Storage / File Fallback",
-    dbName: isMongoConnected ? mongoose.connection.name : null,
-    dbError: lastMongoError,
     timestamp: new Date().toISOString()
   });
 });
@@ -246,7 +367,7 @@ app.get('/api/status', (req, res) => {
 // 2. Auth Routes
 
 // POST /api/auth/login - Email ID & Password login with single active session enforcement
-app.post('/api/auth/login', async (req, res) => {
+app.post('/api/auth/login', authLimiter, async (req, res) => {
   try {
     const { email, username, password } = req.body;
     const loginIdentifier = normalizeEmail(email || username);
@@ -299,10 +420,10 @@ app.post('/api/auth/login', async (req, res) => {
       sessionId: newSessionId
     };
 
-    const token = jwt.sign(tokenPayload, JWT_SECRET, { expiresIn: '7d' });
+    const token = jwt.sign(tokenPayload, getJwtSecret(), { expiresIn: '7d' });
+    setAuthCookie(res, token);
 
     return apiSuccess(res, {
-      token,
       user: {
         userId: user.userId || String(user._id),
         name: user.name || user.username || "User",
@@ -319,7 +440,7 @@ app.post('/api/auth/login', async (req, res) => {
   }
 });
 
-// POST /api/auth/logout - Clear activeSessionId on explicit logout
+// POST /api/auth/logout - Clear activeSessionId and auth cookie on explicit logout
 app.post('/api/auth/logout', authenticateToken, async (req, res) => {
   try {
     const { userId, email, username, sessionId } = req.user;
@@ -334,8 +455,10 @@ app.post('/api/auth/logout', authenticateToken, async (req, res) => {
       },
       { $set: { activeSessionId: null } }
     );
+    clearAuthCookie(res);
     return apiSuccess(res, null, "Logged out successfully");
   } catch (e) {
+    clearAuthCookie(res);
     return apiError(res, e.message, 500);
   }
 });
@@ -353,7 +476,7 @@ app.post('/api/auth/setup-email', authenticateToken, async (req, res) => {
     // Check if email is already taken by another account
     const existing = await User.findOne({
       email: cleanEmail,
-      _id: { $ne: req.user.userId }
+      userId: { $ne: req.user.userId }
     });
     if (existing) {
       return apiError(res, "This email address is already registered to another account", 400);
@@ -381,10 +504,10 @@ app.post('/api/auth/setup-email', authenticateToken, async (req, res) => {
       shopId: req.user.shopId,
       sessionId: req.user.sessionId
     };
-    const token = jwt.sign(tokenPayload, JWT_SECRET, { expiresIn: '7d' });
+    const token = jwt.sign(tokenPayload, getJwtSecret(), { expiresIn: '7d' });
+    setAuthCookie(res, token);
 
     return apiSuccess(res, {
-      token,
       user: {
         userId: req.user.userId,
         name: req.user.name,
@@ -401,7 +524,7 @@ app.post('/api/auth/setup-email', authenticateToken, async (req, res) => {
 });
 
 // POST /api/auth/register - Register Shop & Owner Account with Unique Email
-app.post('/api/auth/register', async (req, res) => {
+app.post('/api/auth/register', authLimiter, async (req, res) => {
   try {
     const { shopName, phone, email, ownerName, ownerUsername, ownerPassword } = req.body;
 
@@ -418,8 +541,8 @@ app.post('/api/auth/register', async (req, res) => {
       return apiError(res, "Please provide a valid email address", 400);
     }
 
-    if (password.length < 6) {
-      return apiError(res, "Password must be at least 6 characters long", 400);
+    if (password.length < 8) {
+      return apiError(res, "Password must be at least 8 characters long", 400);
     }
 
     const shopId = "shop_" + Date.now();
@@ -469,10 +592,10 @@ app.post('/api/auth/register', async (req, res) => {
       role: user.role,
       shopId: user.shopId,
       sessionId
-    }, JWT_SECRET, { expiresIn: '7d' });
+    }, getJwtSecret(), { expiresIn: '7d' });
+    setAuthCookie(res, token);
 
     return apiSuccess(res, {
-      token,
       user: { userId: user.userId, name: user.name, email: user.email, role: user.role, shopId: user.shopId },
       shop: { id: shop.shopId, name: shop.name, phone: shop.phone, email: shop.email }
     }, "Shop & Owner account registered successfully");
@@ -499,7 +622,7 @@ app.get('/api/auth/me', authenticateToken, async (req, res) => {
 // ================= PASSWORD RESET WITH EMAIL OTP =================
 
 // Step 1: Send OTP to registered email
-app.post('/api/auth/forgot-password/send-otp', async (req, res) => {
+app.post('/api/auth/forgot-password/send-otp', otpLimiter, async (req, res) => {
   try {
     const { email } = req.body;
     const cleanEmail = normalizeEmail(email);
@@ -554,7 +677,7 @@ app.post('/api/auth/forgot-password/send-otp', async (req, res) => {
 });
 
 // Step 2: Verify OTP
-app.post('/api/auth/forgot-password/verify-otp', async (req, res) => {
+app.post('/api/auth/forgot-password/verify-otp', otpLimiter, async (req, res) => {
   try {
     const { email, otp } = req.body;
     const cleanEmail = normalizeEmail(email);
@@ -621,7 +744,7 @@ app.post('/api/auth/forgot-password/verify-otp', async (req, res) => {
 });
 
 // Step 3: Reset Password with single-use authorization token
-app.post('/api/auth/forgot-password/reset-password', async (req, res) => {
+app.post('/api/auth/forgot-password/reset-password', otpLimiter, async (req, res) => {
   try {
     const { resetToken, newPassword, confirmPassword } = req.body;
 
@@ -637,8 +760,8 @@ app.post('/api/auth/forgot-password/reset-password', async (req, res) => {
       return apiError(res, "Passwords do not match", 400);
     }
 
-    if (newPassword.length < 6) {
-      return apiError(res, "Password must be at least 6 characters long", 400);
+    if (newPassword.length < 8) {
+      return apiError(res, "Password must be at least 8 characters long", 400);
     }
 
     const tokenHash = crypto.createHash('sha256').update(resetToken).digest('hex');
@@ -725,8 +848,6 @@ app.put('/api/shops/:id', authenticateToken, requireRole("owner"), async (req, r
     const cleanPhone = phone !== undefined ? phone.trim() : "";
     const cleanEmail = email ? normalizeEmail(email) : "";
 
-    console.log(`[API:Shop] Saving profile updates for shopId=${id}:`, { name: cleanName, phone: cleanPhone, email: cleanEmail });
-
     const shop = await Shop.findOneAndUpdate(
       getShopMongoQuery(id),
       {
@@ -749,7 +870,6 @@ app.put('/api/shops/:id', authenticateToken, requireRole("owner"), async (req, r
       );
     }
 
-    console.log(`[API:Shop] Persisted shop updates to MongoDB Atlas successfully for shopId=${id}`);
     return apiSuccess(res, {
       id: shop.shopId || shop.id || String(shop._id),
       shopId: shop.shopId || shop.id || String(shop._id),
@@ -769,8 +889,6 @@ app.put('/api/auth/profile', authenticateToken, async (req, res) => {
   try {
     const { name, email, phone, currentPassword, newPassword } = req.body;
     const userId = req.user.userId;
-
-    console.log(`[API:Profile] Updating personal profile for userId=${userId}:`, { name, email, phone });
 
     const userQuery = {
       $or: [
@@ -818,8 +936,8 @@ app.put('/api/auth/profile', authenticateToken, async (req, res) => {
       if (!comparePassword(currentPassword, userDoc.password)) {
         return apiError(res, "Current password is incorrect", 400);
       }
-      if (newPassword.trim().length < 6) {
-        return apiError(res, "New password must be at least 6 characters long", 400);
+      if (newPassword.trim().length < 8) {
+        return apiError(res, "New password must be at least 8 characters long", 400);
       }
       passwordHash = hashPassword(newPassword.trim());
     }
@@ -852,7 +970,8 @@ app.put('/api/auth/profile', authenticateToken, async (req, res) => {
       role: userDoc.role,
       shopId: userDoc.shopId,
       sessionId
-    }, JWT_SECRET, { expiresIn: '7d' });
+    }, getJwtSecret(), { expiresIn: '7d' });
+    setAuthCookie(res, token);
 
     const safeUser = {
       userId: userDoc.userId || String(userDoc._id),
@@ -864,10 +983,79 @@ app.put('/api/auth/profile', authenticateToken, async (req, res) => {
       shopId: userDoc.shopId
     };
 
-    console.log(`[API:Profile] Persisted user profile updates to database for ${cleanEmail}`);
-    return apiSuccess(res, { user: safeUser, token }, "Account profile updated successfully in database");
+    return apiSuccess(res, { user: safeUser }, "Account profile updated successfully in database");
   } catch (e) {
     console.error('[API:Profile] Error updating user profile:', e);
+    return apiError(res, e.message, 500);
+  }
+});
+
+// GET /api/auth/export-data - Export authenticated user's shop & account data (DPDP/GDPR portability)
+app.get('/api/auth/export-data', authenticateToken, async (req, res) => {
+  try {
+    const { userId, shopId, role } = req.user;
+    const userDoc = await User.findOne({ $or: [{ userId }, { email: req.user.email }] });
+    if (!userDoc) return apiError(res, "User account not found", 404);
+
+    const payload = {
+      exportedAt: new Date().toISOString(),
+      account: sanitizeUser(userDoc)
+    };
+
+    if (role === 'owner') {
+      const [shop, products, stocks, activities] = await Promise.all([
+        Shop.findOne({ shopId }).lean(),
+        Product.find({ shopId }).lean(),
+        Stock.find({ shopId }).lean(),
+        Activity.find({ shopId }).sort({ timestamp: -1 }).lean()
+      ]);
+      payload.shop = shop;
+      payload.products = products;
+      payload.stocks = stocks;
+      payload.activities = activities;
+    }
+
+    return apiSuccess(res, payload, "Data export generated successfully");
+  } catch (e) {
+    return apiError(res, e.message, 500);
+  }
+});
+
+// DELETE /api/auth/account - Self-service account deletion with password verification
+app.delete('/api/auth/account', authenticateToken, async (req, res) => {
+  try {
+    const { currentPassword, confirmPhrase } = req.body || {};
+    if (!currentPassword) {
+      return apiError(res, "Current password is required to delete your account", 400);
+    }
+
+    const userDoc = await User.findOne({ $or: [{ userId: req.user.userId }, { email: req.user.email }] });
+    if (!userDoc) return apiError(res, "User account not found", 404);
+
+    if (!comparePassword(currentPassword, userDoc.password)) {
+      return apiError(res, "Current password is incorrect", 401);
+    }
+
+    if (userDoc.role === 'owner') {
+      if (confirmPhrase !== 'DELETE_MY_SHOP') {
+        return apiError(res, 'Owner account deletion requires confirmPhrase: "DELETE_MY_SHOP"', 400);
+      }
+      const shopId = userDoc.shopId;
+      await Promise.all([
+        Activity.deleteMany({ shopId }),
+        Stock.deleteMany({ shopId }),
+        Product.deleteMany({ shopId }),
+        User.deleteMany({ shopId }),
+        Shop.deleteMany({ shopId })
+      ]);
+      clearAuthCookie(res);
+      return apiSuccess(res, null, "Shop and all associated accounts/data permanently deleted.");
+    }
+
+    await User.deleteOne({ _id: userDoc._id });
+    clearAuthCookie(res);
+    return apiSuccess(res, null, "Your account has been permanently deleted.");
+  } catch (e) {
     return apiError(res, e.message, 500);
   }
 });
@@ -916,8 +1104,8 @@ app.post('/api/users', authenticateToken, requireRole("owner"), async (req, res)
       return apiError(res, "Please provide a valid email address", 400);
     }
 
-    if (password.length < 4) {
-      return apiError(res, "Password must be at least 4 characters long", 400);
+    if (password.length < 8) {
+      return apiError(res, "Password must be at least 8 characters long", 400);
     }
 
     const cleanName = (name || cleanEmail.split('@')[0]).trim();
@@ -1109,7 +1297,8 @@ app.get('/api/stocks', authenticateToken, async (req, res) => {
       query.category = category;
     }
     if (colour && colour !== "all") {
-      query.colour = new RegExp(`^${colour}$`, 'i');
+      const safeColour = String(colour).replace(/[-[\]{}()*+?.,\\^$|#\s]/g, '\\$&');
+      query.colour = new RegExp(`^${safeColour}$`, 'i');
     }
     if (unit && unit !== "all") {
       query.unit = unit.toLowerCase();
@@ -1392,33 +1581,51 @@ app.post('/api/stocks', authenticateToken, requireRole("owner", "partner"), asyn
     const activityId = "act_" + Date.now() + "_" + Math.random().toString(36).substring(2, 5);
     let activityNotes = notes && notes.trim() ? notes.trim() : (isNewStockRecord ? "Added stock to catalog" : "Restocked item");
 
-    await Activity.create({
-      activityId,
-      shopId,
-      type: "add",
-      productId,
-      itemId: stockItem.stockId,
-      itemName: stockItem.name,
-      category: stockItem.category,
-      colour: selectedColour,
-      customColour: finalCustomColour,
-      quantity: qty,
-      unit: cleanUnit,
-      price: parsedPrice,
-      brandName: cleanBrand,
-      dealerName: cleanDealer,
-      ...(idempotencyKey ? { idempotencyKey } : {}),
-      buyDate: parsedBuyDate,
-      transactionType: cleanTxType,
-      billNo: finalBillNo,
-      challanNo: finalChallanNo,
-      user: req.user.username,
-      role: req.user.role,
-      timestamp: new Date(),
-      notes: activityNotes,
-      location: cleanLocation,
-      ragNumber: cleanRag
-    });
+    try {
+      await Activity.create({
+        activityId,
+        shopId,
+        type: "add",
+        productId,
+        itemId: stockItem.stockId,
+        itemName: stockItem.name,
+        category: stockItem.category,
+        colour: selectedColour,
+        customColour: finalCustomColour,
+        quantity: qty,
+        unit: cleanUnit,
+        price: parsedPrice,
+        brandName: cleanBrand,
+        dealerName: cleanDealer,
+        ...(idempotencyKey ? { idempotencyKey } : {}),
+        buyDate: parsedBuyDate,
+        transactionType: cleanTxType,
+        billNo: finalBillNo,
+        challanNo: finalChallanNo,
+        user: req.user.username,
+        role: req.user.role,
+        timestamp: new Date(),
+        notes: activityNotes,
+        location: cleanLocation,
+        ragNumber: cleanRag
+      });
+    } catch (actErr) {
+      // Multi-instance serverless idempotency: if another instance inserted this idempotencyKey first, roll back stock delta
+      if (actErr.code === 11000 && idempotencyKey) {
+        if (isNewStockRecord) {
+          await Stock.deleteOne({ stockId: stockItem.stockId, shopId });
+        } else {
+          await Stock.updateOne({ stockId: stockItem.stockId, shopId }, { $inc: { quantity: -qty } });
+        }
+        const existingStock = await Stock.findOne({ shopId, productId }).lean();
+        return apiSuccess(
+          res,
+          existingStock ? { ...existingStock, id: existingStock.stockId, duplicate: true } : { duplicate: true },
+          "Duplicate submission ignored (already processed)."
+        );
+      }
+      throw actErr;
+    }
 
     return apiSuccess(res, { ...stockItem.toObject(), id: stockItem.stockId }, `Successfully added ${qty} ${cleanUnit.toUpperCase()} of "${productName}".`);
 
@@ -1798,7 +2005,7 @@ app.get('/api/activities', authenticateToken, async (req, res) => {
   }
 });
 
-// Client SPA routing fallback for non-API routes
+// Client SPA routing fallback for non-API routes (only serve built dist/index.html)
 app.get('*', (req, res, next) => {
   if (req.path.startsWith('/api')) {
     return next();
@@ -1807,7 +2014,7 @@ app.get('*', (req, res, next) => {
   if (fs.existsSync(distIndex)) {
     return res.sendFile(distIndex);
   }
-  return res.sendFile(path.join(__dirname, '../index.html'));
+  return res.status(404).send('Frontend build not found. Run npm run build.');
 });
 
 // Export Express App for Vercel Serverless Function & Local server execution
