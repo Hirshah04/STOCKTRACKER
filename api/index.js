@@ -124,8 +124,11 @@ function getJwtSecret() {
   }
   return secret;
 }
-let isMongoConnected = false;
+function getJwtSecretSafe() {
+  return process.env.JWT_SECRET || JWT_SECRET || null;
+}
 
+let isMongoConnected = false;
 let lastMongoError = null;
 
 async function connectDB() {
@@ -142,25 +145,23 @@ async function connectDB() {
     isMongoConnected = false;
     return false;
   }
+
   try {
-    await mongoose.connect(mongoUri, {
-      serverSelectionTimeoutMS: 5000,
-      connectTimeoutMS: 5000
-    });
-    isMongoConnected = true;
+    if (!global._mongoConnectPromise) {
+      global._mongoConnectPromise = mongoose.connect(mongoUri, {
+        serverSelectionTimeoutMS: 5000,
+        connectTimeoutMS: 5000,
+        maxPoolSize: 10
+      });
+    }
+    await global._mongoConnectPromise;
+    isMongoConnected = mongoose.connection.readyState === 1;
     lastMongoError = null;
-    console.log(`\n==================================================`);
-    console.log(` SUCCESS: Connected to MongoDB Atlas!`);
-    console.log(` Database: ${mongoose.connection.name}`);
-    console.log(`==================================================\n`);
-    return true;
+    return isMongoConnected;
   } catch (e) {
+    global._mongoConnectPromise = null;
     lastMongoError = e.message;
-    console.error(`\n==================================================`);
-    console.error(` WARNING: MongoDB connection failed!`);
-    console.error(` Error: ${e.message}`);
-    console.error(` Notice: MongoDB-only mode active; API routes will return 503 until connected.`);
-    console.error(`==================================================\n`);
+    console.error('[DB] MongoDB connection failed:', e.message);
     isMongoConnected = false;
     return false;
   }
@@ -394,11 +395,14 @@ function isFutureDate(dateInput) {
 
 // ================= ROUTES =================
 
-// 1. System Health / Status (never expose internal DB name or errors)
+// 1. System Health / Status (separates app health from DB readiness; never exposes secrets/stack traces)
 app.get('/api/status', (req, res) => {
   apiSuccess(res, {
-    status: "online",
+    status: isMongoConnected ? "healthy" : "degraded",
+    app: "online",
+    database: isMongoConnected ? "connected" : "unavailable",
     dbConnected: isMongoConnected,
+    jwtConfigured: Boolean(getJwtSecretSafe()),
     timestamp: new Date().toISOString()
   });
 });
@@ -2159,6 +2163,15 @@ app.get('*', (req, res, next) => {
     return res.sendFile(distIndex);
   }
   return res.status(404).send('Frontend build not found. Run npm run build.');
+});
+
+// Global Express error handler (prevents HTML/stack trace leaks on malformed JSON or middleware errors)
+app.use((err, req, res, next) => {
+  if (err && err.type === 'entity.parse.failed') {
+    return apiError(res, 'Invalid JSON request body.', 400);
+  }
+  console.error('[API:UnhandledError]', err?.message || err);
+  return apiError(res, 'Internal server error.', 500);
 });
 
 // Export Express App for Vercel Serverless Function & Local server execution
