@@ -6,23 +6,15 @@ export const aiService = {
     return apiRequest(`/api/ai/insights?tzOffsetMinutes=${tzOffsetMinutes}`);
   },
 
-  async getHistory() {
-    return apiRequest('/api/ai/history');
-  },
-
-  async sendMessage(message) {
+  async sendMessage(message, { lastIntent = null, signal = undefined } = {}) {
     return apiRequest('/api/ai/chat', {
       method: 'POST',
+      signal,
       body: {
         message,
+        lastIntent: lastIntent || undefined,
         tzOffsetMinutes: new Date().getTimezoneOffset()
       }
-    });
-  },
-
-  async clearHistory() {
-    return apiRequest('/api/ai/history', {
-      method: 'DELETE'
     });
   }
 };

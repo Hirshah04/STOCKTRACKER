@@ -280,7 +280,18 @@ async function run() {
         'Staff rejected with 403 Forbidden on all AI endpoints (/insights, /history, /chat, DELETE /history)'
       );
 
-      // Clear history for Shop A
+      // Verify temporary chat session: no ChatHistory persisted in MongoDB & follow-up works via lastIntent
+      const persistedChatCount = await ChatHistory.countDocuments({ shopId: shopIdA });
+      check(persistedChatCount === 0, 'Temporary chat session: 0 ChatHistory documents persisted in MongoDB');
+
+      const followUpChat = await request(port, '/api/ai/chat', 'POST', {
+        message: 'What about yesterday?',
+        lastIntent: 'getTotalRevenue',
+        tzOffsetMinutes: 0
+      }, { Cookie: cookieA });
+      check(followUpChat.status === 200 && followUpChat.body.data.intent === 'getTotalRevenue', 'Follow-up via in-memory lastIntent works without DB persistence');
+
+      // Clear history endpoint remains safe no-op for Shop A
       const clr = await request(port, '/api/ai/history', 'DELETE', null, { Cookie: cookieA });
       check(clr.status === 200, 'Cleared Shop A chat history');
     }

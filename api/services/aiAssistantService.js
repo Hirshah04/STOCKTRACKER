@@ -1,6 +1,5 @@
 const analytics = require('./analyticsService');
 const forecast = require('./forecastService');
-const ChatHistory = require('../models/ChatHistory');
 
 const ALLOWLISTED_FUNCTIONS = {
   getTotalRevenue: analytics.getTotalRevenue,
@@ -375,7 +374,7 @@ async function optionalPolishWithLLM(question, fnName, verifiedAnswer, verifiedD
   }
 }
 
-async function handleChatQuery({ shopId, userId, message, tzOffsetMinutes = 0 }) {
+async function handleChatQuery({ shopId, message, lastIntent = null, tzOffsetMinutes = 0 }) {
   if (!message || typeof message !== 'string') {
     throw new Error('Question message is required.');
   }
@@ -390,13 +389,9 @@ async function handleChatQuery({ shopId, userId, message, tzOffsetMinutes = 0 })
     }
   }
 
-  // Load most recent assistant intent for follow-up context
-  const lastAssistant = await ChatHistory.findOne({ shopId, userId, role: 'assistant' })
-    .sort({ timestamp: -1 })
-    .lean();
-
+  const safeLastIntent = typeof lastIntent === 'string' && ALLOWLISTED_FUNCTIONS[lastIntent] ? lastIntent : null;
   const { fnName, params } = recognizeIntent(cleanMsg, {
-    lastIntent: lastAssistant?.intent || null
+    lastIntent: safeLastIntent
   });
 
   let assistantPayload;
@@ -419,20 +414,6 @@ async function handleChatQuery({ shopId, userId, message, tzOffsetMinutes = 0 })
       chart: formatted.chart
     };
   }
-
-  const now = new Date();
-  await ChatHistory.insertMany([
-    { shopId, userId, role: 'user', content: cleanMsg, timestamp: now },
-    {
-      shopId,
-      userId,
-      role: 'assistant',
-      content: assistantPayload.answer,
-      intent: assistantPayload.intent,
-      structuredData: { table: assistantPayload.table, chart: assistantPayload.chart },
-      timestamp: new Date(now.getTime() + 1)
-    }
-  ]);
 
   return assistantPayload;
 }

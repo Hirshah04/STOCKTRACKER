@@ -1,6 +1,6 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { aiService } from '../services/aiService';
-import { Sparkles, X, Send, Trash2 } from 'lucide-react';
+import { Sparkles, X, Trash2 } from 'lucide-react';
 import './FloatingAIChat.css';
 
 const SUGGESTED_QUESTIONS = [
@@ -69,47 +69,111 @@ function CompactChart({ chart }) {
 export function FloatingAIChat() {
   const [isOpen, setIsOpen] = useState(false);
   const [messages, setMessages] = useState([]);
-  const [historyLoaded, setHistoryLoaded] = useState(false);
   const [sending, setSending] = useState(false);
-  const [hasUnread, setHasUnread] = useState(false);
   const [input, setInput] = useState('');
-  const endRef = useRef(null);
+  const [lastIntent, setLastIntent] = useState(null);
+  const [viewportStyle, setViewportStyle] = useState({});
 
-  useEffect(() => {
-    const openHandler = () => setIsOpen(true);
-    window.addEventListener('stocktracker_open_ai_chat', openHandler);
-    return () => window.removeEventListener('stocktracker_open_ai_chat', openHandler);
+  const endRef = useRef(null);
+  const inputRef = useRef(null);
+  const sendingRef = useRef(false);
+  const sessionIdRef = useRef(0);
+  const abortControllerRef = useRef(null);
+
+  const resetAndAbortSession = useCallback(() => {
+    sessionIdRef.current += 1;
+    if (abortControllerRef.current) {
+      abortControllerRef.current.abort();
+      abortControllerRef.current = null;
+    }
+    sendingRef.current = false;
+    setSending(false);
+    setMessages([]);
+    setInput('');
+    setLastIntent(null);
   }, []);
 
+  const openChat = useCallback(() => {
+    resetAndAbortSession();
+    setIsOpen(true);
+  }, [resetAndAbortSession]);
+
+  const closeChat = useCallback(() => {
+    resetAndAbortSession();
+    setIsOpen(false);
+  }, [resetAndAbortSession]);
+
   useEffect(() => {
-    if (!isOpen || historyLoaded) return;
-    aiService.getHistory()
-      .then(res => {
-        setMessages(res.data || []);
-        setHistoryLoaded(true);
-      })
-      .catch(() => setHistoryLoaded(true));
-  }, [isOpen, historyLoaded]);
+    const openHandler = () => openChat();
+    window.addEventListener('stocktracker_open_ai_chat', openHandler);
+    return () => {
+      window.removeEventListener('stocktracker_open_ai_chat', openHandler);
+      if (abortControllerRef.current) abortControllerRef.current.abort();
+    };
+  }, [openChat]);
+
+  // Adjust panel cleanly above virtual keyboard on mobile via visualViewport
+  useEffect(() => {
+    if (!isOpen || typeof window === 'undefined' || !window.visualViewport) {
+      setViewportStyle({});
+      return;
+    }
+
+    const updateViewport = () => {
+      if (window.innerWidth > 768) {
+        setViewportStyle({});
+        return;
+      }
+      const vv = window.visualViewport;
+      const keyboardOffset = Math.max(0, window.innerHeight - (vv.height + vv.offsetTop));
+      const isKeyboardOpen = keyboardOffset > 80;
+      const bottomPx = isKeyboardOpen ? keyboardOffset + 8 : 74;
+      const availHeight = Math.max(260, vv.height - (isKeyboardOpen ? 24 : 92));
+      setViewportStyle({
+        bottom: `${bottomPx}px`,
+        height: `${Math.min(520, availHeight)}px`
+      });
+    };
+
+    updateViewport();
+    window.visualViewport.addEventListener('resize', updateViewport);
+    window.visualViewport.addEventListener('scroll', updateViewport);
+    return () => {
+      window.visualViewport.removeEventListener('resize', updateViewport);
+      window.visualViewport.removeEventListener('scroll', updateViewport);
+    };
+  }, [isOpen]);
 
   useEffect(() => {
     if (isOpen) {
-      setHasUnread(false);
       endRef.current?.scrollIntoView({ behavior: 'smooth' });
     }
   }, [isOpen, messages, sending]);
 
   const handleSend = async (textOverride) => {
     const text = (textOverride !== undefined ? textOverride : input).trim();
-    if (!text || sending) return;
+    if (!text || sendingRef.current) return;
+
+    const currentSession = sessionIdRef.current;
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
+    sendingRef.current = true;
+    setSending(true);
 
     const userMsg = { _id: `u_${Date.now()}`, role: 'user', content: text };
     setMessages(prev => [...prev, userMsg]);
     if (textOverride === undefined) setInput('');
-    setSending(true);
 
     try {
-      const res = await aiService.sendMessage(text);
+      const res = await aiService.sendMessage(text, {
+        lastIntent,
+        signal: controller.signal
+      });
+      // Ignore stale response if chat was closed or reset while pending
+      if (sessionIdRef.current !== currentSession) return;
+
       const data = res.data || {};
+      if (data.intent) setLastIntent(data.intent);
       setMessages(prev => [
         ...prev,
         {
@@ -119,8 +183,8 @@ export function FloatingAIChat() {
           structuredData: { table: data.table, chart: data.chart }
         }
       ]);
-      if (!isOpen) setHasUnread(true);
     } catch (err) {
+      if (err?.name === 'AbortError' || sessionIdRef.current !== currentSession) return;
       setMessages(prev => [
         ...prev,
         {
@@ -131,17 +195,11 @@ export function FloatingAIChat() {
         }
       ]);
     } finally {
-      setSending(false);
-    }
-  };
-
-  const handleClear = async () => {
-    if (sending) return;
-    try {
-      await aiService.clearHistory();
-      setMessages([]);
-    } catch {
-      // Ignore transient clear errors
+      if (sessionIdRef.current === currentSession) {
+        abortControllerRef.current = null;
+        sendingRef.current = false;
+        setSending(false);
+      }
     }
   };
 
@@ -156,6 +214,7 @@ export function FloatingAIChat() {
     <>
       <div
         className={`floating-ai-panel${isOpen ? ' open' : ''}`}
+        style={isOpen ? viewportStyle : undefined}
         role="dialog"
         aria-label="Stocktracker AI Assistant"
         aria-hidden={!isOpen}
@@ -178,10 +237,9 @@ export function FloatingAIChat() {
               <button
                 type="button"
                 className="floating-ai-icon-btn"
-                onClick={handleClear}
+                onClick={resetAndAbortSession}
                 title="Clear conversation"
                 aria-label="Clear conversation"
-                disabled={sending}
               >
                 <Trash2 size={15} />
               </button>
@@ -189,7 +247,7 @@ export function FloatingAIChat() {
             <button
               type="button"
               className="floating-ai-icon-btn"
-              onClick={() => setIsOpen(false)}
+              onClick={closeChat}
               title="Close chat"
               aria-label="Close chat"
             >
@@ -242,34 +300,33 @@ export function FloatingAIChat() {
           <div ref={endRef} />
         </div>
 
-        <div className="floating-ai-input-area">
+        <form
+          className="floating-ai-input-area"
+          onSubmit={(e) => {
+            e.preventDefault();
+            handleSend();
+          }}
+        >
           <textarea
+            ref={inputRef}
             rows={1}
             className="floating-ai-textarea"
             value={input}
             onChange={(e) => setInput(e.target.value)}
             onKeyDown={handleKeyDown}
-            placeholder="Ask anything about your business..."
+            enterKeyHint="send"
+            placeholder="Ask anything about your business... (Enter to send)"
             disabled={sending}
             maxLength={1000}
             aria-label="Chat message"
           />
-          <button
-            type="button"
-            className="floating-ai-send-btn"
-            onClick={() => handleSend()}
-            disabled={sending || !input.trim()}
-            aria-label="Send message"
-          >
-            <Send size={16} />
-          </button>
-        </div>
+        </form>
       </div>
 
       <button
         type="button"
-        className="floating-ai-trigger"
-        onClick={() => setIsOpen(prev => !prev)}
+        className={`floating-ai-trigger${isOpen ? ' is-open' : ''}`}
+        onClick={() => (isOpen ? closeChat() : openChat())}
         aria-label={isOpen ? 'Close Stocktracker AI' : 'Open Stocktracker AI'}
         aria-expanded={isOpen}
       >

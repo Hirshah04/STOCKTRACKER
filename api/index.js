@@ -2154,11 +2154,11 @@ app.get('/api/ai/history', authenticateToken, requireRole("owner", "partner"), a
 
 app.post('/api/ai/chat', authenticateToken, requireRole("owner", "partner"), async (req, res) => {
   try {
-    const { message, tzOffsetMinutes } = req.body || {};
+    const { message, lastIntent, tzOffsetMinutes } = req.body || {};
     const result = await handleChatQuery({
       shopId: req.user.shopId,
-      userId: req.user.userId,
       message,
+      lastIntent: lastIntent || null,
       tzOffsetMinutes: Number(tzOffsetMinutes) || 0
     });
     return apiSuccess(res, result);
