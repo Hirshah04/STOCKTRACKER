@@ -31,6 +31,7 @@ const stockSchema = new mongoose.Schema({
   location: { type: String, default: "Shop" },
   ragNumber: { type: String, default: "" },
   minStock: { type: Number, default: 5 },
+  leadTimeDays: { type: Number, default: 7, min: 0 },
   lowStockAlertEnabled: { type: Boolean, default: false },
   lowStockThreshold: { type: Number, default: 5 },
   createdBy: { type: String, default: "system" }

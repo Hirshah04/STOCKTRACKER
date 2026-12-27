@@ -17,6 +17,7 @@ import Sidebar from './components/Sidebar';
 import BottomNavigation from './components/BottomNavigation';
 import LoadingIndicator from './components/LoadingIndicator';
 import EmailSetupModal from './components/EmailSetupModal';
+import FloatingAIChat from './components/FloatingAIChat';
 
 // Pages
 import Login from './pages/Login';
@@ -27,6 +28,7 @@ import SellStock from './pages/SellStock';
 import DefectiveStock from './pages/DefectiveStock';
 import StockCategory from './pages/StockCategory';
 import ActivityLog from './pages/ActivityLog';
+import AIAssistant from './pages/AIAssistant';
 import Profile from './pages/Profile';
 
 function MainApp() {
@@ -63,9 +65,9 @@ function MainApp() {
     if (tabId !== 'defective-stock') setDefectivePreselectedId(null);
 
     // Enforce role restrictions:
-    // Partner has full inventory management access (products, add-stock)
+    // Partner has full inventory & AI analytics access (products, add-stock, ai-assistant)
     // Profile is owner-only
-    if (['products', 'add-stock'].includes(tabId) && !canManageStock) {
+    if (['products', 'add-stock', 'ai-assistant'].includes(tabId) && !canManageStock) {
       setActiveTab('dashboard');
       return;
     }
@@ -86,6 +88,7 @@ function MainApp() {
     'sell-stock': 'Sell Stock & Counter Sales',
     'defective-stock': 'Defective & Damaged Goods',
     'transactions': 'Activity Logs & Audit Trail',
+    'ai-assistant': 'AI Business Assistant',
     'profile': 'Shop Settings & Team'
   };
 
@@ -144,6 +147,10 @@ function MainApp() {
             <ActivityLog />
           )}
 
+          {activeTab === 'ai-assistant' && canManageStock && (
+            <AIAssistant />
+          )}
+
           {activeTab === 'profile' && isOwner && (
             <Profile />
           )}
@@ -157,6 +164,9 @@ function MainApp() {
 
         {/* Modal for legacy accounts missing an email address */}
         <EmailSetupModal />
+
+        {/* Global Floating Stocktracker AI Chatbot (Owner & Partner Only) */}
+        {canManageStock && <FloatingAIChat />}
       </div>
     </div>
   );

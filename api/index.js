@@ -29,6 +29,10 @@ const Activity = require('./models/Activity');
 const Shop = require('./models/Shop');
 const User = require('./models/User');
 const Product = require('./models/Product');
+const ChatHistory = require('./models/ChatHistory');
+const { handleChatQuery } = require('./services/aiAssistantService');
+const analyticsService = require('./services/analyticsService');
+const forecastService = require('./services/forecastService');
 
 mongoose.set('sanitizeFilter', true);
 
@@ -230,9 +234,18 @@ function csrfProtection(req, res, next) {
   next();
 }
 
+const aiLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 30,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { success: false, message: 'Too many AI assistant requests. Please wait a few minutes.' }
+});
+
 app.use('/api/auth/login', authLimiter);
 app.use('/api/auth/register', authLimiter);
 app.use('/api/auth/forgot-password', otpLimiter);
+app.use('/api/ai', aiLimiter);
 app.use('/api', requireMongoDB);
 app.use('/api', csrfProtection);
 
@@ -2010,6 +2023,84 @@ app.get('/api/activities', authenticateToken, async (req, res) => {
     }
 
     return apiSuccess(res, activities);
+  } catch (e) {
+    return apiError(res, e.message, 500);
+  }
+});
+
+// 8. AI Business Analytics Assistant Endpoints (Protected, Owner & Partner Only, Read-Only Analytics)
+app.get('/api/ai/insights', authenticateToken, requireRole("owner", "partner"), async (req, res) => {
+  try {
+    const shopId = req.user.shopId;
+    const tzOffsetMinutes = Number(req.query.tzOffsetMinutes) || 0;
+    const [todayRevenue, monthRevenue, categoryRevenue, topProducts, stockMovement, demandForecast, reorderRecs] = await Promise.all([
+      analyticsService.getTotalRevenue({ shopId, period: 'today', tzOffsetMinutes }),
+      analyticsService.getTotalRevenue({ shopId, period: 'month', tzOffsetMinutes }),
+      analyticsService.getCategoryRevenue({ shopId, period: 'month', tzOffsetMinutes }),
+      analyticsService.getTopSellingProducts({ shopId, period: 'month', limit: 6, tzOffsetMinutes }),
+      analyticsService.getStockMovement({ shopId, days: 30 }),
+      forecastService.predictProductDemand({ shopId, horizonDays: 30 }),
+      forecastService.getReorderRecommendations({ shopId, horizonDays: 30 })
+    ]);
+    return apiSuccess(res, {
+      todayRevenue,
+      monthRevenue,
+      categoryRevenue,
+      topProducts,
+      stockMovement: {
+        windowDays: stockMovement.windowDays,
+        totalProducts: stockMovement.totalProducts,
+        fastCount: stockMovement.fastMoving.length,
+        mediumCount: stockMovement.mediumMoving.length,
+        slowCount: stockMovement.slowMoving.length,
+        nonMovingCount: stockMovement.nonMoving.length
+      },
+      demandForecast,
+      reorderRecs
+    });
+  } catch (e) {
+    return apiError(res, e.message, 500);
+  }
+});
+
+app.get('/api/ai/history', authenticateToken, requireRole("owner", "partner"), async (req, res) => {
+  try {
+    const messages = await ChatHistory.find({
+      shopId: req.user.shopId,
+      userId: req.user.userId
+    })
+      .sort({ timestamp: 1 })
+      .limit(50)
+      .lean();
+    return apiSuccess(res, messages);
+  } catch (e) {
+    return apiError(res, e.message, 500);
+  }
+});
+
+app.post('/api/ai/chat', authenticateToken, requireRole("owner", "partner"), async (req, res) => {
+  try {
+    const { message, tzOffsetMinutes } = req.body || {};
+    const result = await handleChatQuery({
+      shopId: req.user.shopId,
+      userId: req.user.userId,
+      message,
+      tzOffsetMinutes: Number(tzOffsetMinutes) || 0
+    });
+    return apiSuccess(res, result);
+  } catch (e) {
+    const status = /required|must be|disallowed/i.test(e.message) ? 400 : 500;
+    return apiError(res, e.message, status);
+  }
+});
+
+app.delete('/api/ai/history', authenticateToken, requireRole("owner", "partner"), async (req, res) => {
+  try {
+    await ChatHistory.deleteMany({
+      shopId: req.user.shopId,
+      userId: req.user.userId
+    });
+    return apiSuccess(res, null, "Conversation cleared");
   } catch (e) {
     return apiError(res, e.message, 500);
   }

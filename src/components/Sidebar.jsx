@@ -8,6 +8,7 @@ import {
   TrendingDown,
   AlertOctagon,
   ClipboardList,
+  Sparkles,
   Store,
   LogOut,
   X
@@ -67,6 +68,12 @@ export function Sidebar({
       roles: ['owner', 'partner', 'staff']
     },
     {
+      id: 'ai-assistant',
+      label: 'AI Business Assistant',
+      icon: Sparkles,
+      roles: ['owner', 'partner']
+    },
+    {
       id: 'profile',
       label: 'Shop Settings',
       icon: Store,
@@ -123,12 +130,6 @@ export function Sidebar({
               {user?.role === 'owner' ? '👑 Shop Owner' : user?.role === 'partner' ? '🤝 Shop Partner' : '👤 Staff Account'}
             </span>
           </div>
-        </div>
-
-        {/* Database Status Indicator */}
-        <div className="sidebar-db-status">
-          <span className={`status-dot ${dbMode === 'mongodb' ? 'connected' : 'local'}`} />
-          <span>{dbMode === 'mongodb' ? 'Cloud MongoDB Active' : 'Local Fallback Active'}</span>
         </div>
 
         {/* Navigation Menu */}
