@@ -4,7 +4,7 @@
   "description": "Stock Tracker / Inventory Management Website backed by MongoDB API",
   "main": "api/index.js",
   "engines": {
-    "node": ">=20.19.0"
+    "node": ">=20.19.0 <25"
   },
   "scripts": {
     "dev": "vite",
