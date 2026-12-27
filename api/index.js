@@ -191,6 +191,18 @@ function apiError(res, message = "An error occurred", code = 400) {
   });
 }
 
+function logServerError(req, stage, err) {
+  console.error('[API:Error]', {
+    endpoint: `${req?.method || 'UNKNOWN'} ${req?.originalUrl || req?.url || ''}`,
+    stage,
+    errorName: err?.name || 'Error',
+    message: err?.message || String(err),
+    dbConnected: isMongoConnected,
+    readyState: mongoose.connection.readyState,
+    stack: err?.stack
+  });
+}
+
 const AUTH_COOKIE_NAME = 'stocktaker_auth';
 
 function setAuthCookie(res, token) {
@@ -411,6 +423,7 @@ app.get('/api/status', (req, res) => {
 
 // POST /api/auth/login - Email ID & Password login with single active session enforcement
 app.post('/api/auth/login', authLimiter, async (req, res) => {
+  let stage = 'validate_input';
   try {
     const { email, username, password } = req.body || {};
     const loginIdentifier = normalizeEmail(email || username);
@@ -422,6 +435,7 @@ app.post('/api/auth/login', authLimiter, async (req, res) => {
     let user = null;
     let shop = null;
 
+    stage = 'user_lookup';
     user = await User.findOne({
       $or: [
         { email: loginIdentifier },
@@ -429,6 +443,7 @@ app.post('/api/auth/login', authLimiter, async (req, res) => {
       ]
     });
 
+    stage = 'password_verify';
     if (user && comparePassword(password, user.password)) {
       shop = await Shop.findOne({ shopId: user.shopId });
     } else {
@@ -445,6 +460,7 @@ app.post('/api/auth/login', authLimiter, async (req, res) => {
     }
 
     // Generate new active session ID to enforce single active session per account
+    stage = 'session_update';
     const newSessionId = crypto.randomUUID();
     user.activeSessionId = newSessionId;
 
@@ -454,6 +470,7 @@ app.post('/api/auth/login', authLimiter, async (req, res) => {
     );
 
     // Generate JWT Token with session info
+    stage = 'jwt_sign';
     const tokenPayload = {
       userId: user.userId || String(user._id),
       email: user.email,
@@ -464,6 +481,7 @@ app.post('/api/auth/login', authLimiter, async (req, res) => {
     };
 
     const token = jwt.sign(tokenPayload, getJwtSecret(), { expiresIn: '7d' });
+    stage = 'set_cookie';
     setAuthCookie(res, token);
 
     return apiSuccess(res, {
@@ -479,7 +497,7 @@ app.post('/api/auth/login', authLimiter, async (req, res) => {
       shop: shop ? { id: shop.shopId || shop.id, name: shop.name, phone: shop.phone, email: shop.email } : null
     }, "Login successful");
   } catch (e) {
-    console.error('[API:Error] Unexpected error:', e.message);
+    logServerError(req, `auth:login:${stage}`, e);
     return apiError(res, "Authentication service is temporarily unavailable. Please try again later.", 500);
   }
 });
@@ -2170,7 +2188,7 @@ app.use((err, req, res, next) => {
   if (err && err.type === 'entity.parse.failed') {
     return apiError(res, 'Invalid JSON request body.', 400);
   }
-  console.error('[API:UnhandledError]', err?.message || err);
+  logServerError(req, 'unhandled_middleware', err);
   return apiError(res, 'Internal server error.', 500);
 });
 
