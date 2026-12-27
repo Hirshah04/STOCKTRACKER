@@ -114,9 +114,11 @@ if (fs.existsSync(distPath)) {
 
 // Database connection (MongoDB Only - No JSON File Storage)
 const JWT_SECRET = process.env.JWT_SECRET;
-if (!JWT_SECRET) {
-  console.error('[Startup] WARNING: JWT_SECRET environment variable is not set.');
-}
+console.log('[Stage] ENV_VALIDATION_COMPLETED', {
+  hasMongoUri: Boolean(process.env.MONGODB_URI || process.env.DATABASE_URL || process.env.MONGODB_URI_MONGODB_URI),
+  hasJwtSecret: Boolean(JWT_SECRET),
+  nodeEnv: process.env.NODE_ENV || 'development'
+});
 function getJwtSecret() {
   const secret = process.env.JWT_SECRET || JWT_SECRET;
   if (!secret) {
@@ -147,6 +149,7 @@ async function connectDB() {
   }
 
   try {
+    console.log('[Stage] DATABASE_CONNECTION_STARTED');
     if (!global._mongoConnectPromise) {
       global._mongoConnectPromise = mongoose.connect(mongoUri, {
         serverSelectionTimeoutMS: 5000,
@@ -157,6 +160,7 @@ async function connectDB() {
     await global._mongoConnectPromise;
     isMongoConnected = mongoose.connection.readyState === 1;
     lastMongoError = null;
+    if (isMongoConnected) console.log('[Stage] DATABASE_CONNECTED');
     return isMongoConnected;
   } catch (e) {
     global._mongoConnectPromise = null;
@@ -169,6 +173,9 @@ async function connectDB() {
 
 // Middleware to ensure DB attempt before handling requests
 app.use(async (req, res, next) => {
+  if (req.path.startsWith('/api')) {
+    console.log('[Stage] API_STARTED', { method: req.method, path: req.path });
+  }
   await connectDB();
   next();
 });
@@ -436,6 +443,7 @@ app.post('/api/auth/login', authLimiter, async (req, res) => {
     let shop = null;
 
     stage = 'user_lookup';
+    console.log('[Stage] USER_LOOKUP_STARTED');
     user = await User.findOne({
       $or: [
         { email: loginIdentifier },
@@ -444,6 +452,7 @@ app.post('/api/auth/login', authLimiter, async (req, res) => {
     });
 
     stage = 'password_verify';
+    console.log('[Stage] PASSWORD_VERIFICATION_STARTED');
     if (user && comparePassword(password, user.password)) {
       shop = await Shop.findOne({ shopId: user.shopId });
     } else {
@@ -481,6 +490,7 @@ app.post('/api/auth/login', authLimiter, async (req, res) => {
     };
 
     const token = jwt.sign(tokenPayload, getJwtSecret(), { expiresIn: '7d' });
+    console.log('[Stage] JWT_GENERATION_COMPLETED');
     stage = 'set_cookie';
     setAuthCookie(res, token);
 
