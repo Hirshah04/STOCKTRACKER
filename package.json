@@ -3,6 +3,9 @@
   "version": "1.0.0",
   "description": "Stock Tracker / Inventory Management Website backed by MongoDB API",
   "main": "api/index.js",
+  "engines": {
+    "node": ">=20.19.0"
+  },
   "scripts": {
     "dev": "vite",
     "build": "vite build",
@@ -23,7 +26,7 @@
     "helmet": "^8.3.1",
     "jsonwebtoken": "^9.0.3",
     "lucide-react": "^1.53.0",
-    "mongoose": "^8.3.0",
+    "mongoose": "^9.13.6",
     "nodemailer": "^10.1.2",
     "react": "^19.3.0",
     "react-dom": "^19.3.0",
