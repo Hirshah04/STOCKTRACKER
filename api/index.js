@@ -6,10 +6,20 @@ const cookieParser = require('cookie-parser');
 const mongoose = require('mongoose');
 const fs = require('fs');
 const path = require('path');
+const dns = require('dns');
 const crypto = require('crypto');
+
+if (process.env.NODE_ENV !== 'production') {
+  dns.setServers(['8.8.8.8', '1.1.1.1']);
+}
 const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
-require('dotenv').config();
+const dotenv = require('dotenv');
+const localEnvPath = path.join(__dirname, '../.env.local');
+if (fs.existsSync(localEnvPath)) {
+  dotenv.config({ path: localEnvPath });
+}
+dotenv.config();
 
 const { sendOtpEmail } = require('./emailService');
 
@@ -129,7 +139,7 @@ async function connectDB() {
     console.error(`\n==================================================`);
     console.error(` WARNING: MongoDB connection failed!`);
     console.error(` Error: ${e.message}`);
-    console.error(` Notice: App running in Local Fallback mode.`);
+    console.error(` Notice: MongoDB-only mode active; API routes will return 503 until connected.`);
     console.error(`==================================================\n`);
     isMongoConnected = false;
     return false;

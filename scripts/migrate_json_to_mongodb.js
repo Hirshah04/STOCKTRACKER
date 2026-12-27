@@ -1,7 +1,16 @@
 const fs = require('fs');
 const path = require('path');
+const dns = require('dns');
 const mongoose = require('mongoose');
-require('dotenv').config();
+if (process.env.NODE_ENV !== 'production') {
+  dns.setServers(['8.8.8.8', '1.1.1.1']);
+}
+const dotenv = require('dotenv');
+const localEnvPath = path.join(__dirname, '../.env.local');
+if (fs.existsSync(localEnvPath)) {
+  dotenv.config({ path: localEnvPath });
+}
+dotenv.config();
 
 const Shop = require('../api/models/Shop');
 const User = require('../api/models/User');
