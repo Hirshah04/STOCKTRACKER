@@ -4,6 +4,7 @@ const helmet = require('helmet');
 const { rateLimit } = require('express-rate-limit');
 const cookieParser = require('cookie-parser');
 const mongoose = require('mongoose');
+require('mongoose/lib/helpers/discriminator/getDiscriminatorByKey');
 const fs = require('fs');
 const path = require('path');
 const dns = require('dns');
