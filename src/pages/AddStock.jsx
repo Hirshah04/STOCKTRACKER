@@ -26,7 +26,7 @@ function createIdempotencyKey() {
 }
 
 export function AddStock({ onNavigate }) {
-  const { isOwner } = useAuth();
+  const { canManageStock } = useAuth();
   const { showToast } = useToast();
 
   const [products, setProducts] = useState([]);
@@ -79,7 +79,7 @@ export function AddStock({ onNavigate }) {
   const handleSubmit = async (e) => {
     e.preventDefault();
 
-    if (!isOwner) {
+    if (!canManageStock) {
       showToast('Staff accounts are not authorized to add stock.', 'danger');
       return;
     }
@@ -191,7 +191,7 @@ export function AddStock({ onNavigate }) {
             </p>
           </div>
 
-          {!isOwner ? (
+          {!canManageStock ? (
             <div className="form-summary-box" style={{ borderColor: 'var(--danger-border)', backgroundColor: 'var(--danger-bg)' }}>
               <div style={{ display: 'flex', alignItems: 'center', gap: 10, color: 'var(--danger)' }}>
                 <AlertCircle size={20} />

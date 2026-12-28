@@ -29,7 +29,7 @@ import {
 import './Dashboard.css';
 
 export function Dashboard({ onNavigate }) {
-  const { user, shopInfo, isOwner } = useAuth();
+  const { user, shopInfo, canManageStock } = useAuth();
 
   const [products, setProducts] = useState([]);
   const [inventory, setInventory] = useState([]);
@@ -155,7 +155,7 @@ export function Dashboard({ onNavigate }) {
 
         {/* Quick Actions */}
         <div className="page-actions">
-          {isOwner && (
+          {canManageStock && (
             <button
               type="button"
               className="btn btn-outline"
@@ -166,7 +166,7 @@ export function Dashboard({ onNavigate }) {
             </button>
           )}
 
-          {isOwner && (
+          {canManageStock && (
             <button
               type="button"
               className="btn btn-primary"

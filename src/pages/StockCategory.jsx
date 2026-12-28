@@ -34,7 +34,7 @@ import {
 import './StockCategory.css';
 
 export function StockCategory({ onNavigate, onTriggerSell, onTriggerDefective }) {
-  const { isOwner } = useAuth();
+  const { canManageStock } = useAuth();
   const { showToast } = useToast();
 
   const [inventory, setInventory] = useState([]);
@@ -273,7 +273,7 @@ export function StockCategory({ onNavigate, onTriggerSell, onTriggerDefective })
           >
             <AlertOctagon size={15} />
           </button>
-          {isOwner && (
+          {canManageStock && (
             <button
               type="button"
               className="btn-table-action text-danger"
@@ -312,7 +312,7 @@ export function StockCategory({ onNavigate, onTriggerSell, onTriggerDefective })
             <span>Export CSV</span>
           </button>
 
-          {isOwner && (
+          {canManageStock && (
             <button
               type="button"
               className="btn btn-primary"

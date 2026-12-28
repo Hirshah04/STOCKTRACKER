@@ -44,7 +44,8 @@ app.use(helmet({
     directives: {
       defaultSrc: ["'self'"],
       scriptSrc: ["'self'"],
-      styleSrc: ["'self'", "'unsafe-inline'"],
+      styleSrc: ["'self'", "'unsafe-inline'", "https://fonts.googleapis.com"],
+      fontSrc: ["'self'", "https://fonts.gstatic.com", "data:"],
       imgSrc: ["'self'", "data:", "blob:"],
       connectSrc: ["'self'"],
       frameAncestors: ["'none'"]
@@ -568,26 +569,41 @@ app.post('/api/auth/login', authLimiter, async (req, res) => {
   }
 });
 
-// POST /api/auth/logout - Clear activeSessionId and auth cookie on explicit logout
-app.post('/api/auth/logout', authenticateToken, async (req, res) => {
+// POST /api/auth/logout - Clear activeSessionId (when token valid) and always clear auth cookie
+app.post('/api/auth/logout', async (req, res) => {
   try {
-    const { userId, email, username, sessionId } = req.user;
-    await User.updateOne(
-      {
-        $or: [
-          ...(userId ? [{ userId }] : []),
-          ...(email ? [{ email }] : []),
-          ...(username ? [{ username }] : [])
-        ],
-        ...(sessionId ? { activeSessionId: sessionId } : {})
-      },
-      { $set: { activeSessionId: null } }
-    );
+    const authHeader = req.headers['authorization'];
+    const bearerToken = authHeader && authHeader.split(' ')[1];
+    const cookieToken = req.cookies && req.cookies[AUTH_COOKIE_NAME];
+    const token = cookieToken || bearerToken;
+    const secret = getJwtSecretSafe();
+
+    if (token && secret) {
+      try {
+        const decoded = jwt.verify(token, secret);
+        const orConditions = [];
+        if (decoded?.userId) orConditions.push({ userId: decoded.userId });
+        if (decoded?.email) orConditions.push({ email: decoded.email });
+        if (decoded?.username) orConditions.push({ username: decoded.username });
+        if (orConditions.length > 0) {
+          await User.updateOne(
+            {
+              $or: orConditions,
+              ...(decoded.sessionId ? { activeSessionId: decoded.sessionId } : {})
+            },
+            { $set: { activeSessionId: null } }
+          );
+        }
+      } catch {
+        // Ignore expired/invalid token during logout; still clear cookie below
+      }
+    }
+
     clearAuthCookie(res);
     return apiSuccess(res, null, "Logged out successfully");
   } catch (e) {
     clearAuthCookie(res);
-    return apiError(res, e.message, 500);
+    return handleRouteError(req, res, 'auth:logout', e, "Logged out with warnings.");
   }
 });
 
