@@ -133,6 +133,23 @@ function getJwtSecretSafe() {
 let isMongoConnected = false;
 let lastMongoError = null;
 
+if (!global._mongoListenersAttached) {
+  mongoose.connection.on('connected', () => {
+    isMongoConnected = true;
+    lastMongoError = null;
+  });
+  mongoose.connection.on('disconnected', () => {
+    isMongoConnected = false;
+    global._mongoConnectPromise = null;
+  });
+  mongoose.connection.on('error', (err) => {
+    isMongoConnected = false;
+    lastMongoError = err?.message || 'MongoDB connection error';
+    global._mongoConnectPromise = null;
+  });
+  global._mongoListenersAttached = true;
+}
+
 async function connectDB() {
   if (mongoose.connection.readyState === 1) {
     isMongoConnected = true;
@@ -150,6 +167,10 @@ async function connectDB() {
 
   try {
     console.log('[Stage] DATABASE_CONNECTION_STARTED');
+    // Reset stale resolved/rejected promise if Mongoose is no longer connected or connecting
+    if (mongoose.connection.readyState !== 2) {
+      global._mongoConnectPromise = null;
+    }
     if (!global._mongoConnectPromise) {
       global._mongoConnectPromise = mongoose.connect(mongoUri, {
         serverSelectionTimeoutMS: 5000,
@@ -208,6 +229,33 @@ function logServerError(req, stage, err) {
     readyState: mongoose.connection.readyState,
     stack: err?.stack
   });
+}
+
+function isDbUnavailableError(err) {
+  if (mongoose.connection.readyState !== 1) return true;
+  const dbErrNames = new Set([
+    'MongoNetworkError',
+    'MongoServerSelectionError',
+    'MongooseServerSelectionError',
+    'MongoNotConnectedError',
+    'MongoTopologyClosedError'
+  ]);
+  if (err?.name && dbErrNames.has(err.name)) return true;
+  return /buffering timed out|ECONNREFUSED|ENOTFOUND|ETIMEDOUT|topology was destroyed|Client must be connected/i.test(err?.message || '');
+}
+
+function handleRouteError(req, res, stage, err, fallbackMessage = "Request failed due to a server error. Please try again later.") {
+  logServerError(req, stage, err);
+  if (isDbUnavailableError(err)) {
+    return apiError(res, "Service temporarily unavailable: database connection error. Please try again.", 503);
+  }
+  if (err?.name === 'ValidationError' || err?.name === 'CastError') {
+    return apiError(res, "Invalid request data.", 400);
+  }
+  if (err?.code === 11000) {
+    return apiError(res, "A record with these details already exists.", 409);
+  }
+  return apiError(res, fallbackMessage, 500);
 }
 
 const AUTH_COOKIE_NAME = 'stocktaker_auth';
@@ -309,58 +357,67 @@ async function authenticateToken(req, res, next) {
   try {
     secret = getJwtSecret();
   } catch (err) {
-    return apiError(res, "Server authentication configuration error.", 500);
+    logServerError(req, 'AUTH_JWT_SECRET', err);
+    return apiError(res, "Authentication service configuration is temporarily unavailable.", 503);
   }
 
-  jwt.verify(token, secret, async (err, decoded) => {
-    if (err) {
-      return apiError(res, "Invalid or expired token.", 401);
+  let decoded;
+  try {
+    decoded = jwt.verify(token, secret);
+  } catch (err) {
+    const msg = err?.name === 'TokenExpiredError'
+      ? "Session expired. Please sign in again."
+      : "Invalid or expired token.";
+    return apiError(res, msg, 401);
+  }
+
+  const orConditions = [];
+  if (decoded?.userId) orConditions.push({ userId: decoded.userId });
+  if (decoded?.email) orConditions.push({ email: decoded.email });
+  if (decoded?.username || decoded?.email) {
+    orConditions.push({ username: decoded.username || decoded.email });
+  }
+
+  if (orConditions.length === 0) {
+    return apiError(res, "Invalid or expired token.", 401);
+  }
+
+  try {
+    const user = await User.findOne({ $or: orConditions });
+
+    if (!user) {
+      return apiError(res, "User account no longer exists.", 401);
     }
 
-    try {
-      let user = null;
-      user = await User.findOne({
-        $or: [
-          { userId: decoded.userId },
-          { email: decoded.email },
-          { username: decoded.username || decoded.email }
-        ]
+    if (user.status === 'disabled') {
+      return apiError(res, "Your account has been disabled. Please contact the shop owner.", 403);
+    }
+
+    // Single active session validation:
+    // If the session ID in token does not match activeSessionId on user record,
+    // it means a newer login occurred on another device or the password was reset.
+    if (decoded.sessionId && user.activeSessionId && decoded.sessionId !== user.activeSessionId) {
+      return res.status(401).json({
+        success: false,
+        code: "SESSION_REVOKED",
+        message: "Your account was logged in on another device. Please sign in again."
       });
-
-      if (!user) {
-        return apiError(res, "User account no longer exists.", 401);
-      }
-
-      if (user.status === 'disabled') {
-        return apiError(res, "Your account has been disabled. Please contact the shop owner.", 403);
-      }
-
-      // Single active session validation:
-      // If the session ID in token does not match activeSessionId on user record,
-      // it means a newer login occurred on another device or the password was reset.
-      if (decoded.sessionId && user.activeSessionId && decoded.sessionId !== user.activeSessionId) {
-        return res.status(401).json({
-          success: false,
-          code: "SESSION_REVOKED",
-          message: "Your account was logged in on another device. Please sign in again."
-        });
-      }
-
-      req.user = {
-        userId: user.userId || String(user._id),
-        name: user.name || user.username || "User",
-        email: user.email,
-        username: user.username || user.name || (user.email ? user.email.split('@')[0] : "user"),
-        role: user.role,
-        shopId: user.shopId,
-        sessionId: decoded.sessionId
-      };
-
-      next();
-    } catch (dbErr) {
-      return apiError(res, "Authentication check failed: " + dbErr.message, 500);
     }
-  });
+
+    req.user = {
+      userId: user.userId || String(user._id),
+      name: user.name || user.username || "User",
+      email: user.email,
+      username: user.username || user.name || (user.email ? user.email.split('@')[0] : "user"),
+      role: user.role,
+      shopId: user.shopId,
+      sessionId: decoded.sessionId
+    };
+
+    next();
+  } catch (dbErr) {
+    return handleRouteError(req, res, 'AUTH_USER_LOOKUP', dbErr, "Authentication check failed due to a server error.");
+  }
 }
 
 function requireRole(...allowedRoles) {
@@ -507,8 +564,7 @@ app.post('/api/auth/login', authLimiter, async (req, res) => {
       shop: shop ? { id: shop.shopId || shop.id, name: shop.name, phone: shop.phone, email: shop.email } : null
     }, "Login successful");
   } catch (e) {
-    logServerError(req, `auth:login:${stage}`, e);
-    return apiError(res, "Authentication service is temporarily unavailable. Please try again later.", 500);
+    return handleRouteError(req, res, `auth:login:${stage}`, e, "Authentication failed due to a server error. Please try again.");
   }
 });
 
@@ -591,8 +647,7 @@ app.post('/api/auth/setup-email', authenticateToken, async (req, res) => {
       }
     }, "Email address registered successfully");
   } catch (e) {
-    console.error('[API:Error] Unexpected error:', e.message);
-    return apiError(res, "Authentication service is temporarily unavailable. Please try again later.", 500);
+    return handleRouteError(req, res, 'ROUTE_HANDLER', e);
   }
 });
 
@@ -673,8 +728,7 @@ app.post('/api/auth/register', authLimiter, async (req, res) => {
       shop: { id: shop.shopId, name: shop.name, phone: shop.phone, email: shop.email }
     }, "Shop & Owner account registered successfully");
   } catch (e) {
-    console.error('[API:Error] Unexpected error:', e.message);
-    return apiError(res, "Authentication service is temporarily unavailable. Please try again later.", 500);
+    return handleRouteError(req, res, 'ROUTE_HANDLER', e);
   }
 });
 
@@ -689,8 +743,7 @@ app.get('/api/auth/me', authenticateToken, async (req, res) => {
       shop: shop ? { id: shop.shopId || shop.id, name: shop.name, phone: shop.phone, email: shop.email } : null
     });
   } catch (e) {
-    console.error('[API:Error] Unexpected error:', e.message);
-    return apiError(res, "Authentication service is temporarily unavailable. Please try again later.", 500);
+    return handleRouteError(req, res, 'ROUTE_HANDLER', e);
   }
 });
 
@@ -747,8 +800,7 @@ app.post('/api/auth/forgot-password/send-otp', otpLimiter, async (req, res) => {
 
     return apiSuccess(res, null, genericConfirmation);
   } catch (e) {
-    console.error('[API:Error] Unexpected error:', e.message);
-    return apiError(res, "Authentication service is temporarily unavailable. Please try again later.", 500);
+    return handleRouteError(req, res, 'ROUTE_HANDLER', e);
   }
 });
 
@@ -815,8 +867,7 @@ app.post('/api/auth/forgot-password/verify-otp', otpLimiter, async (req, res) =>
 
     return apiSuccess(res, { resetToken }, "Verification successful");
   } catch (e) {
-    console.error('[API:Error] Unexpected error:', e.message);
-    return apiError(res, "Authentication service is temporarily unavailable. Please try again later.", 500);
+    return handleRouteError(req, res, 'ROUTE_HANDLER', e);
   }
 });
 
@@ -874,8 +925,7 @@ app.post('/api/auth/forgot-password/reset-password', otpLimiter, async (req, res
 
     return apiSuccess(res, null, "Password reset successfully. Please log in with your new password.");
   } catch (e) {
-    console.error('[API:Error] Unexpected error:', e.message);
-    return apiError(res, "Authentication service is temporarily unavailable. Please try again later.", 500);
+    return handleRouteError(req, res, 'ROUTE_HANDLER', e);
   }
 });
 
@@ -891,8 +941,7 @@ app.get('/api/shops/:id', authenticateToken, async (req, res) => {
     if (!shop) return apiError(res, "Shop not found", 404);
     return apiSuccess(res, shop);
   } catch (e) {
-    console.error('[API:Error] Unexpected error:', e.message);
-    return apiError(res, "Authentication service is temporarily unavailable. Please try again later.", 500);
+    return handleRouteError(req, res, 'ROUTE_HANDLER', e);
   }
 });
 
@@ -1096,8 +1145,7 @@ app.get('/api/auth/export-data', authenticateToken, async (req, res) => {
 
     return apiSuccess(res, payload, "Data export generated successfully");
   } catch (e) {
-    console.error('[API:Error] Unexpected error:', e.message);
-    return apiError(res, "Authentication service is temporarily unavailable. Please try again later.", 500);
+    return handleRouteError(req, res, 'ROUTE_HANDLER', e);
   }
 });
 
@@ -1136,8 +1184,7 @@ app.delete('/api/auth/account', authenticateToken, async (req, res) => {
     clearAuthCookie(res);
     return apiSuccess(res, null, "Your account has been permanently deleted.");
   } catch (e) {
-    console.error('[API:Error] Unexpected error:', e.message);
-    return apiError(res, "Authentication service is temporarily unavailable. Please try again later.", 500);
+    return handleRouteError(req, res, 'ROUTE_HANDLER', e);
   }
 });
 
@@ -1163,8 +1210,7 @@ app.get('/api/users', authenticateToken, requireRole("owner"), async (req, res) 
       createdAt: u.createdAt
     })));
   } catch (e) {
-    console.error('[API:Error] Unexpected error:', e.message);
-    return apiError(res, "Authentication service is temporarily unavailable. Please try again later.", 500);
+    return handleRouteError(req, res, 'ROUTE_HANDLER', e);
   }
 });
 
@@ -1231,8 +1277,7 @@ app.post('/api/users', authenticateToken, requireRole("owner"), async (req, res)
       status: user.status
     }, `${role === 'partner' ? 'Partner' : 'Staff'} account created successfully`);
   } catch (e) {
-    console.error('[API:Error] Unexpected error:', e.message);
-    return apiError(res, "Authentication service is temporarily unavailable. Please try again later.", 500);
+    return handleRouteError(req, res, 'ROUTE_HANDLER', e);
   }
 });
 
@@ -1266,8 +1311,7 @@ app.delete('/api/users/:identifier', authenticateToken, requireRole("owner"), as
     await User.deleteOne({ _id: targetUser._id });
     return apiSuccess(res, null, "Account removed successfully");
   } catch (e) {
-    console.error('[API:Error] Unexpected error:', e.message);
-    return apiError(res, "Authentication service is temporarily unavailable. Please try again later.", 500);
+    return handleRouteError(req, res, 'ROUTE_HANDLER', e);
   }
 });
 
@@ -1290,8 +1334,7 @@ app.get('/api/products', authenticateToken, async (req, res) => {
       updatedAt: p.updatedAt
     })));
   } catch (e) {
-    console.error('[API:Error] Unexpected error:', e.message);
-    return apiError(res, "Authentication service is temporarily unavailable. Please try again later.", 500);
+    return handleRouteError(req, res, 'ROUTE_HANDLER', e);
   }
 });
 
@@ -1340,7 +1383,7 @@ app.post('/api/products', authenticateToken, requireRole("owner", "partner"), as
 
     // Log activity
     await Activity.create({
-      activityId: "act_" + Date.now(),
+      activityId: "act_" + Date.now() + "_" + Math.random().toString(36).substring(2, 6),
       shopId,
       type: "product_add",
       productId: product.productId,
@@ -1362,8 +1405,7 @@ app.post('/api/products', authenticateToken, requireRole("owner", "partner"), as
       createdAt: product.createdAt
     }, `Product "${product.name}" added to master list!`);
   } catch (e) {
-    console.error('[API:Error] Unexpected error:', e.message);
-    return apiError(res, "Authentication service is temporarily unavailable. Please try again later.", 500);
+    return handleRouteError(req, res, 'ROUTE_HANDLER', e);
   }
 });
 
@@ -1440,8 +1482,7 @@ app.get('/api/stocks', authenticateToken, async (req, res) => {
 
     return apiSuccess(res, items);
   } catch (e) {
-    console.error('[API:Error] Unexpected error:', e.message);
-    return apiError(res, "Authentication service is temporarily unavailable. Please try again later.", 500);
+    return handleRouteError(req, res, 'ROUTE_HANDLER', e);
   }
 });
 
@@ -1455,8 +1496,7 @@ app.get('/api/stocks/:id', authenticateToken, async (req, res) => {
     if (!doc) return apiError(res, "Stock item not found", 404);
     return apiSuccess(res, { ...doc.toObject(), id: doc.stockId });
   } catch (e) {
-    console.error('[API:Error] Unexpected error:', e.message);
-    return apiError(res, "Authentication service is temporarily unavailable. Please try again later.", 500);
+    return handleRouteError(req, res, 'ROUTE_HANDLER', e);
   }
 });
 
@@ -1718,8 +1758,7 @@ app.post('/api/stocks', authenticateToken, requireRole("owner", "partner"), asyn
     return apiSuccess(res, { ...stockItem.toObject(), id: stockItem.stockId }, `Successfully added ${qty} ${cleanUnit.toUpperCase()} of "${productName}".`);
 
   } catch (e) {
-    console.error('[API:Error] Unexpected error:', e.message);
-    return apiError(res, "Authentication service is temporarily unavailable. Please try again later.", 500);
+    return handleRouteError(req, res, 'ROUTE_HANDLER', e);
   } finally {
     if (lockKey) {
       inFlightIdempotencyKeys.delete(lockKey);
@@ -1778,8 +1817,7 @@ app.get('/api/stocks/:id/purchases', authenticateToken, async (req, res) => {
       }
     });
   } catch (e) {
-    console.error('[API:Error] Unexpected error:', e.message);
-    return apiError(res, "Authentication service is temporarily unavailable. Please try again later.", 500);
+    return handleRouteError(req, res, 'ROUTE_HANDLER', e);
   }
 });
 
@@ -1819,8 +1857,7 @@ app.put('/api/stocks/:id', authenticateToken, requireRole("owner", "partner"), a
     await stock.save();
     return apiSuccess(res, { ...stock.toObject(), id: stock.stockId }, "Stock updated successfully");
   } catch (e) {
-    console.error('[API:Error] Unexpected error:', e.message);
-    return apiError(res, "Authentication service is temporarily unavailable. Please try again later.", 500);
+    return handleRouteError(req, res, 'ROUTE_HANDLER', e);
   }
 });
 
@@ -1835,7 +1872,7 @@ app.delete('/api/stocks/:id', authenticateToken, requireRole("owner", "partner")
 
     // Log activity
     await Activity.create({
-      activityId: "act_" + Date.now(),
+      activityId: "act_" + Date.now() + "_" + Math.random().toString(36).substring(2, 6),
       shopId,
       type: "delete",
       productId: stock.productId,
@@ -1854,8 +1891,7 @@ app.delete('/api/stocks/:id', authenticateToken, requireRole("owner", "partner")
 
     return apiSuccess(res, null, `Product "${stock.name}" deleted`);
   } catch (e) {
-    console.error('[API:Error] Unexpected error:', e.message);
-    return apiError(res, "Authentication service is temporarily unavailable. Please try again later.", 500);
+    return handleRouteError(req, res, 'ROUTE_HANDLER', e);
   }
 });
 
@@ -1945,8 +1981,7 @@ app.post('/api/stocks/:id/sell', authenticateToken, async (req, res) => {
 
     return apiSuccess(res, { ...stock.toObject(), id: stock.stockId }, `Sold ${sellQty} ${stock.unit} of "${stock.name}"`);
   } catch (e) {
-    console.error('[API:Error] Unexpected error:', e.message);
-    return apiError(res, "Authentication service is temporarily unavailable. Please try again later.", 500);
+    return handleRouteError(req, res, 'ROUTE_HANDLER', e);
   }
 });
 
@@ -1997,8 +2032,7 @@ app.post('/api/stocks/:id/defective', authenticateToken, async (req, res) => {
 
     return apiSuccess(res, { ...stock.toObject(), id: stock.stockId }, `Logged ${defQty} defective ${stock.unit} for "${stock.name}"`);
   } catch (e) {
-    console.error('[API:Error] Unexpected error:', e.message);
-    return apiError(res, "Authentication service is temporarily unavailable. Please try again later.", 500);
+    return handleRouteError(req, res, 'ROUTE_HANDLER', e);
   }
 });
 
@@ -2095,8 +2129,7 @@ app.get('/api/activities', authenticateToken, async (req, res) => {
 
     return apiSuccess(res, activities);
   } catch (e) {
-    console.error('[API:Error] Unexpected error:', e.message);
-    return apiError(res, "Authentication service is temporarily unavailable. Please try again later.", 500);
+    return handleRouteError(req, res, 'ROUTE_HANDLER', e);
   }
 });
 
@@ -2131,8 +2164,7 @@ app.get('/api/ai/insights', authenticateToken, requireRole("owner", "partner"), 
       reorderRecs
     });
   } catch (e) {
-    console.error('[API:Error] Unexpected error:', e.message);
-    return apiError(res, "Authentication service is temporarily unavailable. Please try again later.", 500);
+    return handleRouteError(req, res, 'ROUTE_HANDLER', e);
   }
 });
 
@@ -2147,8 +2179,7 @@ app.get('/api/ai/history', authenticateToken, requireRole("owner", "partner"), a
       .lean();
     return apiSuccess(res, messages);
   } catch (e) {
-    console.error('[API:Error] Unexpected error:', e.message);
-    return apiError(res, "Authentication service is temporarily unavailable. Please try again later.", 500);
+    return handleRouteError(req, res, 'ROUTE_HANDLER', e);
   }
 });
 
@@ -2176,8 +2207,7 @@ app.delete('/api/ai/history', authenticateToken, requireRole("owner", "partner")
     });
     return apiSuccess(res, null, "Conversation cleared");
   } catch (e) {
-    console.error('[API:Error] Unexpected error:', e.message);
-    return apiError(res, "Authentication service is temporarily unavailable. Please try again later.", 500);
+    return handleRouteError(req, res, 'ROUTE_HANDLER', e);
   }
 });
 
