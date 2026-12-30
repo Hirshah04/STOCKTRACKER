@@ -144,7 +144,7 @@ export function Dashboard({ onNavigate }) {
       <div className="page-header">
         <div>
           <h1 className="page-title">
-            Welcome back, {user?.username?.toUpperCase()}!
+            Welcome back, {(user?.name || user?.username || 'User').toUpperCase()}!
           </h1>
           <p className="page-subtitle">
             {shopInfo

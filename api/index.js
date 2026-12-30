@@ -34,7 +34,8 @@ const { handleChatQuery } = require('./services/aiAssistantService');
 const analyticsService = require('./services/analyticsService');
 const forecastService = require('./services/forecastService');
 
-mongoose.set('sanitizeFilter', true);
+// Note: req.body and req.query are sanitized by sanitizeObject() below;
+// do not enable global mongoose sanitizeFilter because it wraps internal $in/$gte/$lte/$regex operators in $eq.
 
 const app = express();
 app.set('trust proxy', 1);
