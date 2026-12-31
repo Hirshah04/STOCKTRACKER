@@ -12,7 +12,7 @@ import React, { useState, useEffect, useMemo } from 'react';
 import { stockService } from '../services/stockService';
 import { productService } from '../services/productService';
 import { useToast } from '../hooks/useToast';
-import { getTodayString, isFutureDate, formatUnit } from '../utils/formatters';
+import { getTodayString, isFutureDate, formatUnit, sanitizeNumericInput } from '../utils/formatters';
 import LoadingIndicator from '../components/LoadingIndicator';
 import { TrendingDown, ArrowLeft, Check, Sparkles, AlertCircle } from 'lucide-react';
 import './SellStock.css';
@@ -378,10 +378,10 @@ export function SellStock({ onNavigate, preselectedProductId = null }) {
               <label>Sell Quantity*</label>
               <div className="input-unit-wrapper">
                 <input
-                  type="number"
+                  type="text"
+                  inputMode="numeric"
                   value={sellQty}
-                  onChange={(e) => setSellQty(e.target.value)}
-                  min="1"
+                  onChange={(e) => setSellQty(sanitizeNumericInput(e.target.value))}
                   required
                   placeholder="Enter quantity to sell"
                   className="form-control"
@@ -411,11 +411,10 @@ export function SellStock({ onNavigate, preselectedProductId = null }) {
               <div className="form-group">
                 <label>Selling Price (₹) (Optional)</label>
                 <input
-                  type="number"
+                  type="text"
+                  inputMode="decimal"
                   value={price}
-                  onChange={(e) => setPrice(e.target.value)}
-                  min="0"
-                  step="any"
+                  onChange={(e) => setPrice(sanitizeNumericInput(e.target.value, { allowDecimal: true }))}
                   placeholder="e.g. 500"
                   className="form-control"
                 />

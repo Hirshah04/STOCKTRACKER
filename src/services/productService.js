@@ -10,6 +10,19 @@ export const productService = {
       method: 'POST',
       body: { name, category, sku }
     });
+  },
+
+  async updateProduct(id, { name, category, sku }) {
+    return apiRequest(`/api/products/${encodeURIComponent(id)}`, {
+      method: 'PUT',
+      body: { name, category, sku }
+    });
+  },
+
+  async deleteProduct(id) {
+    return apiRequest(`/api/products/${encodeURIComponent(id)}`, {
+      method: 'DELETE'
+    });
   }
 };
 

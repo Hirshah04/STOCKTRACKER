@@ -55,6 +55,43 @@ export const stockService = {
       query += `&period=${period}`;
     }
     return apiRequest(`/api/activities${query}`);
+  },
+
+  async getCategories() {
+    return apiRequest('/api/categories');
+  },
+
+  async createCategory(name) {
+    return apiRequest('/api/categories', {
+      method: 'POST',
+      body: { name }
+    });
+  },
+
+  async updateCategory(oldName, newName) {
+    return apiRequest('/api/categories', {
+      method: 'PUT',
+      body: { oldName, newName }
+    });
+  },
+
+  async deleteCategory(name) {
+    return apiRequest(`/api/categories/${encodeURIComponent(name)}`, {
+      method: 'DELETE'
+    });
+  },
+
+  async updateSale(activityId, saleData) {
+    return apiRequest(`/api/sales/${encodeURIComponent(activityId)}`, {
+      method: 'PUT',
+      body: saleData
+    });
+  },
+
+  async deleteSale(activityId) {
+    return apiRequest(`/api/sales/${encodeURIComponent(activityId)}`, {
+      method: 'DELETE'
+    });
   }
 };
 

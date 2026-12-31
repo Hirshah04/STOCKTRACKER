@@ -8,6 +8,8 @@ import {
   TrendingDown,
   AlertOctagon,
   ClipboardList,
+  Receipt,
+  PackageCheck,
   Sparkles,
   Store,
   LogOut,
@@ -53,6 +55,18 @@ export function Sidebar({
       id: 'sell-stock',
       label: 'Sell Stock',
       icon: TrendingDown,
+      roles: ['owner', 'partner', 'staff']
+    },
+    {
+      id: 'total-sell-stock',
+      label: 'Total Sell Stock',
+      icon: Receipt,
+      roles: ['owner', 'partner', 'staff']
+    },
+    {
+      id: 'unique-product-stock',
+      label: 'Unique Product Stock',
+      icon: PackageCheck,
       roles: ['owner', 'partner', 'staff']
     },
     {

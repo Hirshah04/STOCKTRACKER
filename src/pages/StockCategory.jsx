@@ -13,7 +13,7 @@ import React, { useState, useEffect, useMemo } from 'react';
 import { stockService } from '../services/stockService';
 import { useAuth } from '../hooks/useAuth';
 import { useToast } from '../hooks/useToast';
-import { formatCurrency, formatUnit, formatDate } from '../utils/formatters';
+import { formatCurrency, formatUnit, formatDate, sanitizeNumericInput, isValidNumericValue } from '../utils/formatters';
 import { exportInventoryToCSV } from '../utils/exportCSV';
 import DataTable from '../components/DataTable';
 import SearchBar from '../components/SearchBar';
@@ -29,6 +29,9 @@ import {
   AlertOctagon,
   Trash2,
   History,
+  Pencil,
+  Tag,
+  Plus,
   X
 } from 'lucide-react';
 import './StockCategory.css';
@@ -57,6 +60,32 @@ export function StockCategory({ onNavigate, onTriggerSell, onTriggerDefective })
   // Delete confirmation
   const [deleteItem, setDeleteItem] = useState(null);
   const [isDeleting, setIsDeleting] = useState(false);
+
+  // Edit stock modal
+  const [editItem, setEditItem] = useState(null);
+  const [editForm, setEditForm] = useState({
+    category: '',
+    quantity: '',
+    unit: 'piece',
+    price: '',
+    brandName: '',
+    colour: '',
+    location: 'Shop',
+    ragNumber: '',
+    lowStockAlertEnabled: false,
+    lowStockThreshold: 5
+  });
+  const [isSavingEdit, setIsSavingEdit] = useState(false);
+
+  // Category management modal
+  const [isCategoryModalOpen, setIsCategoryModalOpen] = useState(false);
+  const [categories, setCategories] = useState([]);
+  const [categoriesLoading, setCategoriesLoading] = useState(false);
+  const [newCategoryName, setNewCategoryName] = useState('');
+  const [editingCatName, setEditingCatName] = useState(null);
+  const [editingCatNewName, setEditingCatNewName] = useState('');
+  const [categoryBusy, setCategoryBusy] = useState(false);
+  const [deleteCategoryTarget, setDeleteCategoryTarget] = useState(null);
 
   // Purchase history modal
   const [historyItem, setHistoryItem] = useState(null);
@@ -175,6 +204,140 @@ export function StockCategory({ onNavigate, onTriggerSell, onTriggerDefective })
     }
   };
 
+  // Handle Edit Stock
+  const handleOpenEdit = (row) => {
+    setEditItem(row);
+    setEditForm({
+      category: row.category || '',
+      quantity: String(row.quantity ?? 0),
+      unit: (row.unit || 'piece').toLowerCase(),
+      price: row.price !== null && row.price !== undefined ? String(row.price) : '',
+      brandName: row.brandName || '',
+      colour: row.colour || '',
+      location: row.location || 'Shop',
+      ragNumber: row.ragNumber || '',
+      lowStockAlertEnabled: Boolean(row.lowStockAlertEnabled),
+      lowStockThreshold: row.lowStockThreshold ?? 5
+    });
+  };
+
+  const handleSaveEdit = async (e) => {
+    e.preventDefault();
+    if (!editItem) return;
+    if (!editForm.category.trim()) {
+      showToast('Category is required.', 'warning');
+      return;
+    }
+    if (!isValidNumericValue(editForm.quantity, { allowDecimal: false, required: true, min: 0 })) {
+      showToast('Quantity must be a valid non-negative whole number.', 'warning');
+      return;
+    }
+    const qtyNum = parseInt(editForm.quantity, 10);
+    if (editForm.price !== '' && !isValidNumericValue(editForm.price, { allowDecimal: true, required: false, min: 0 })) {
+      showToast('Price must be a valid non-negative number.', 'warning');
+      return;
+    }
+    const priceNum = editForm.price === '' ? undefined : parseFloat(editForm.price);
+
+    setIsSavingEdit(true);
+    try {
+      const id = editItem.id || editItem.stockId;
+      await stockService.updateStock(id, {
+        category: editForm.category.trim(),
+        quantity: qtyNum,
+        unit: editForm.unit,
+        ...(priceNum !== undefined ? { price: priceNum } : {}),
+        brandName: editForm.brandName.trim(),
+        colour: editForm.colour.trim() || 'N/A',
+        location: editForm.location.trim() || 'Shop',
+        ragNumber: editForm.ragNumber.trim(),
+        lowStockAlertEnabled: editForm.lowStockAlertEnabled,
+        lowStockThreshold: parseInt(editForm.lowStockThreshold, 10) || 5
+      });
+      showToast(`"${editItem.name}" updated successfully!`, 'success');
+      setEditItem(null);
+      await loadInventory();
+    } catch (err) {
+      showToast('Failed to update stock: ' + err.message, 'danger');
+    } finally {
+      setIsSavingEdit(false);
+    }
+  };
+
+  // Category CRUD handlers
+  const loadCategories = async () => {
+    setCategoriesLoading(true);
+    try {
+      const res = await stockService.getCategories();
+      setCategories(res.data || []);
+    } catch (err) {
+      showToast('Failed to load categories: ' + err.message, 'danger');
+    } finally {
+      setCategoriesLoading(false);
+    }
+  };
+
+  const handleOpenCategories = () => {
+    setIsCategoryModalOpen(true);
+    setEditingCatName(null);
+    setNewCategoryName('');
+    loadCategories();
+  };
+
+  const handleAddCategory = async (e) => {
+    e.preventDefault();
+    if (!newCategoryName.trim()) {
+      showToast('Category name is required.', 'warning');
+      return;
+    }
+    setCategoryBusy(true);
+    try {
+      const res = await stockService.createCategory(newCategoryName.trim());
+      showToast(res.message || 'Category added!', 'success');
+      setNewCategoryName('');
+      await loadCategories();
+    } catch (err) {
+      showToast(err.message || 'Failed to add category.', 'danger');
+    } finally {
+      setCategoryBusy(false);
+    }
+  };
+
+  const handleSaveCategoryRename = async (oldName) => {
+    if (!editingCatNewName.trim()) {
+      showToast('New category name is required.', 'warning');
+      return;
+    }
+    setCategoryBusy(true);
+    try {
+      const res = await stockService.updateCategory(oldName, editingCatNewName.trim());
+      showToast(res.message || 'Category updated!', 'success');
+      setEditingCatName(null);
+      setEditingCatNewName('');
+      await Promise.all([loadCategories(), loadInventory()]);
+    } catch (err) {
+      showToast(err.message || 'Failed to update category.', 'danger');
+    } finally {
+      setCategoryBusy(false);
+    }
+  };
+
+  const handleConfirmDeleteCategory = async () => {
+    if (!deleteCategoryTarget) return;
+    setCategoryBusy(true);
+    try {
+      const res = await stockService.deleteCategory(deleteCategoryTarget.name);
+      showToast(res.message || 'Category deleted.', 'success');
+      setDeleteCategoryTarget(null);
+      await loadCategories();
+    } catch (err) {
+      showToast(err.message || 'Failed to delete category.', 'danger');
+      setDeleteCategoryTarget(null);
+    } finally {
+      setCategoryBusy(false);
+    }
+  };
+
   const columns = [
     {
       header: 'Product Name',
@@ -276,6 +439,16 @@ export function StockCategory({ onNavigate, onTriggerSell, onTriggerDefective })
           {canManageStock && (
             <button
               type="button"
+              className="btn-table-action"
+              title="Edit Stock"
+              onClick={() => handleOpenEdit(row)}
+            >
+              <Pencil size={15} />
+            </button>
+          )}
+          {canManageStock && (
+            <button
+              type="button"
               className="btn-table-action text-danger"
               title="Delete Record"
               onClick={() => setDeleteItem(row)}
@@ -311,6 +484,17 @@ export function StockCategory({ onNavigate, onTriggerSell, onTriggerDefective })
             <Download size={16} />
             <span>Export CSV</span>
           </button>
+
+          {canManageStock && (
+            <button
+              type="button"
+              className="btn btn-outline"
+              onClick={handleOpenCategories}
+            >
+              <Tag size={16} />
+              <span>Manage Categories</span>
+            </button>
+          )}
 
           {canManageStock && (
             <button
@@ -383,6 +567,269 @@ export function StockCategory({ onNavigate, onTriggerSell, onTriggerDefective })
         onConfirm={handleConfirmDelete}
         onClose={() => setDeleteItem(null)}
       />
+
+      {/* Delete Category Confirmation Modal */}
+      <ConfirmationModal
+        isOpen={Boolean(deleteCategoryTarget)}
+        title="Delete Category"
+        message={`Are you sure you want to delete category "${deleteCategoryTarget?.name}"? Categories linked to existing products or stock records cannot be deleted.`}
+        confirmText="Delete Category"
+        confirmVariant="danger"
+        isLoading={categoryBusy}
+        onConfirm={handleConfirmDeleteCategory}
+        onClose={() => setDeleteCategoryTarget(null)}
+      />
+
+      {/* Edit Stock Modal */}
+      {editItem && (
+        <div className="modal-backdrop" onClick={() => setEditItem(null)}>
+          <div className="modal-container modal-lg" onClick={(e) => e.stopPropagation()} role="dialog" aria-modal="true">
+            <div className="modal-header">
+              <h3 style={{ margin: 0 }}>Edit Stock: {editItem.name}</h3>
+              <button type="button" className="modal-close-btn" onClick={() => setEditItem(null)} aria-label="Close">
+                <X size={18} />
+              </button>
+            </div>
+            <form onSubmit={handleSaveEdit}>
+              <div className="modal-body">
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))', gap: 14 }}>
+                  <div className="form-group">
+                    <label>Category*</label>
+                    <input
+                      type="text"
+                      value={editForm.category}
+                      onChange={(e) => setEditForm(f => ({ ...f, category: e.target.value }))}
+                      required
+                    />
+                  </div>
+                  <div className="form-group">
+                    <label>Quantity*</label>
+                    <input
+                      type="text"
+                      inputMode="numeric"
+                      value={editForm.quantity}
+                      onChange={(e) => setEditForm(f => ({ ...f, quantity: sanitizeNumericInput(e.target.value) }))}
+                      required
+                    />
+                  </div>
+                  <div className="form-group">
+                    <label>Unit</label>
+                    <select
+                      value={editForm.unit}
+                      onChange={(e) => setEditForm(f => ({ ...f, unit: e.target.value }))}
+                    >
+                      <option value="piece">Piece</option>
+                      <option value="kg">Kg</option>
+                      <option value="litre">Litre</option>
+                      <option value="meter">Meter</option>
+                      <option value="set">Set</option>
+                    </select>
+                  </div>
+                  <div className="form-group">
+                    <label>Price (₹)</label>
+                    <input
+                      type="text"
+                      inputMode="decimal"
+                      value={editForm.price}
+                      onChange={(e) => setEditForm(f => ({ ...f, price: sanitizeNumericInput(e.target.value, { allowDecimal: true }) }))}
+                    />
+                  </div>
+                  <div className="form-group">
+                    <label>Colour</label>
+                    <input
+                      type="text"
+                      value={editForm.colour}
+                      onChange={(e) => setEditForm(f => ({ ...f, colour: e.target.value }))}
+                    />
+                  </div>
+                  <div className="form-group">
+                    <label>Brand</label>
+                    <input
+                      type="text"
+                      value={editForm.brandName}
+                      onChange={(e) => setEditForm(f => ({ ...f, brandName: e.target.value }))}
+                    />
+                  </div>
+                  <div className="form-group">
+                    <label>Location</label>
+                    <input
+                      type="text"
+                      value={editForm.location}
+                      onChange={(e) => setEditForm(f => ({ ...f, location: e.target.value }))}
+                    />
+                  </div>
+                  <div className="form-group">
+                    <label>Rack / Shelf No.</label>
+                    <input
+                      type="text"
+                      value={editForm.ragNumber}
+                      onChange={(e) => setEditForm(f => ({ ...f, ragNumber: e.target.value }))}
+                    />
+                  </div>
+                </div>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 16, marginTop: 12, flexWrap: 'wrap' }}>
+                  <label style={{ display: 'flex', alignItems: 'center', gap: 8, cursor: 'pointer' }}>
+                    <input
+                      type="checkbox"
+                      checked={editForm.lowStockAlertEnabled}
+                      onChange={(e) => setEditForm(f => ({ ...f, lowStockAlertEnabled: e.target.checked }))}
+                    />
+                    <span>Enable Low Stock Alert</span>
+                  </label>
+                  {editForm.lowStockAlertEnabled && (
+                    <div className="form-group" style={{ marginBottom: 0, width: 160 }}>
+                      <input
+                        type="text"
+                        inputMode="numeric"
+                        value={editForm.lowStockThreshold}
+                        onChange={(e) => setEditForm(f => ({ ...f, lowStockThreshold: sanitizeNumericInput(e.target.value) }))}
+                        placeholder="Threshold"
+                      />
+                    </div>
+                  )}
+                </div>
+              </div>
+              <div className="modal-footer">
+                <button type="button" className="btn btn-outline" onClick={() => setEditItem(null)} disabled={isSavingEdit}>
+                  Cancel
+                </button>
+                <button type="submit" className="btn btn-primary" disabled={isSavingEdit}>
+                  {isSavingEdit ? 'Saving...' : 'Save Changes'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Stock Category Management Modal */}
+      {isCategoryModalOpen && (
+        <div className="modal-backdrop" onClick={() => setIsCategoryModalOpen(false)}>
+          <div className="modal-container modal-lg" onClick={(e) => e.stopPropagation()} role="dialog" aria-modal="true">
+            <div className="modal-header">
+              <h3 style={{ margin: 0 }}>Manage Stock Categories</h3>
+              <button type="button" className="modal-close-btn" onClick={() => setIsCategoryModalOpen(false)} aria-label="Close">
+                <X size={18} />
+              </button>
+            </div>
+            <div className="modal-body">
+              <form onSubmit={handleAddCategory} style={{ display: 'flex', gap: 10, marginBottom: 16, flexWrap: 'wrap' }}>
+                <input
+                  type="text"
+                  value={newCategoryName}
+                  onChange={(e) => setNewCategoryName(e.target.value)}
+                  placeholder="New category name (e.g. Lighting, Electronics)"
+                  style={{ flex: 1, minWidth: 200 }}
+                  disabled={categoryBusy}
+                />
+                <button type="submit" className="btn btn-primary" disabled={categoryBusy}>
+                  <Plus size={16} />
+                  <span>Add Category</span>
+                </button>
+              </form>
+
+              {categoriesLoading ? (
+                <LoadingIndicator text="Loading categories..." />
+              ) : categories.length === 0 ? (
+                <p style={{ color: 'var(--text-muted)', textAlign: 'center', padding: '24px 0' }}>
+                  No categories found yet. Add one above to get started.
+                </p>
+              ) : (
+                <div className="table-container">
+                  <table className="data-table">
+                    <thead>
+                      <tr>
+                        <th>Category Name</th>
+                        <th>Products</th>
+                        <th>Stock Records</th>
+                        <th style={{ textAlign: 'right' }}>Actions</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {categories.map((cat) => {
+                        const isEditing = editingCatName === cat.name;
+                        return (
+                          <tr key={cat.name}>
+                            <td>
+                              {isEditing ? (
+                                <input
+                                  type="text"
+                                  value={editingCatNewName}
+                                  onChange={(e) => setEditingCatNewName(e.target.value)}
+                                  disabled={categoryBusy}
+                                />
+                              ) : (
+                                <strong>{cat.name}</strong>
+                              )}
+                            </td>
+                            <td>{cat.productCount}</td>
+                            <td>{cat.stockCount}</td>
+                            <td style={{ textAlign: 'right' }}>
+                              <div style={{ display: 'inline-flex', gap: 6 }}>
+                                {isEditing ? (
+                                  <>
+                                    <button
+                                      type="button"
+                                      className="btn btn-primary"
+                                      style={{ padding: '4px 10px', fontSize: '0.75rem' }}
+                                      disabled={categoryBusy}
+                                      onClick={() => handleSaveCategoryRename(cat.name)}
+                                    >
+                                      Save
+                                    </button>
+                                    <button
+                                      type="button"
+                                      className="btn btn-outline"
+                                      style={{ padding: '4px 10px', fontSize: '0.75rem' }}
+                                      disabled={categoryBusy}
+                                      onClick={() => setEditingCatName(null)}
+                                    >
+                                      Cancel
+                                    </button>
+                                  </>
+                                ) : (
+                                  <>
+                                    <button
+                                      type="button"
+                                      className="btn-table-action"
+                                      title="Rename Category"
+                                      disabled={categoryBusy}
+                                      onClick={() => {
+                                        setEditingCatName(cat.name);
+                                        setEditingCatNewName(cat.name);
+                                      }}
+                                    >
+                                      <Pencil size={15} />
+                                    </button>
+                                    <button
+                                      type="button"
+                                      className="btn-table-action text-danger"
+                                      title="Delete Category"
+                                      disabled={categoryBusy}
+                                      onClick={() => setDeleteCategoryTarget(cat)}
+                                    >
+                                      <Trash2 size={15} />
+                                    </button>
+                                  </>
+                                )}
+                              </div>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
+            <div className="modal-footer">
+              <button type="button" className="btn btn-outline" onClick={() => setIsCategoryModalOpen(false)}>
+                Close
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Dealer-wise Purchase History Modal */}
       {historyItem && (

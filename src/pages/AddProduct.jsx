@@ -14,8 +14,9 @@ import { useToast } from '../hooks/useToast';
 import { formatDate } from '../utils/formatters';
 import DataTable from '../components/DataTable';
 import SearchBar from '../components/SearchBar';
+import ConfirmationModal from '../components/ConfirmationModal';
 import LoadingIndicator from '../components/LoadingIndicator';
-import { Boxes, Plus, X, Tag, PackagePlus } from 'lucide-react';
+import { Boxes, Plus, X, Tag, PackagePlus, Pencil, Trash2 } from 'lucide-react';
 import './AddProduct.css';
 
 export function AddProduct() {
@@ -26,6 +27,9 @@ export function AddProduct() {
   const [loading, setLoading] = useState(true);
   const [search, setSearch] = useState('');
   const [isModalOpen, setIsModalOpen] = useState(false);
+  const [editingProduct, setEditingProduct] = useState(null);
+  const [deleteTarget, setDeleteTarget] = useState(null);
+  const [isDeleting, setIsDeleting] = useState(false);
   const [submitting, setSubmitting] = useState(false);
 
   // Form State
@@ -49,7 +53,23 @@ export function AddProduct() {
     loadProducts();
   }, []);
 
-  const handleCreateProduct = async (e) => {
+  const openAddModal = () => {
+    setEditingProduct(null);
+    setName('');
+    setSku('');
+    setCategory('');
+    setIsModalOpen(true);
+  };
+
+  const openEditModal = (row) => {
+    setEditingProduct(row);
+    setName(row.name || '');
+    setSku(row.sku || '');
+    setCategory(row.category || '');
+    setIsModalOpen(true);
+  };
+
+  const handleSaveProduct = async (e) => {
     e.preventDefault();
     if (!name.trim() || !category.trim()) {
       showToast('Product name and category are required.', 'warning');
@@ -57,27 +77,50 @@ export function AddProduct() {
     }
 
     if (!canManageStock) {
-      showToast('Forbidden: Staff accounts are not authorized to create products.', 'danger');
+      showToast('Forbidden: Staff accounts are not authorized to manage products.', 'danger');
       return;
     }
 
     setSubmitting(true);
     try {
-      const res = await productService.createProduct({
+      const payload = {
         name: name.trim(),
         category: category.trim(),
         sku: sku.trim()
-      });
-      showToast(res.message || `Product "${name}" added to master list!`, 'success');
+      };
+      const res = editingProduct
+        ? await productService.updateProduct(editingProduct.productId || editingProduct.id, payload)
+        : await productService.createProduct(payload);
+
+      showToast(
+        res.message || (editingProduct ? `Product "${name}" updated!` : `Product "${name}" added to master list!`),
+        'success'
+      );
       setName('');
       setSku('');
       setCategory('');
+      setEditingProduct(null);
       setIsModalOpen(false);
       await loadProducts();
     } catch (err) {
-      showToast(err.message || 'Failed to add product.', 'danger');
+      showToast(err.message || 'Failed to save product.', 'danger');
     } finally {
       setSubmitting(false);
+    }
+  };
+
+  const handleConfirmDelete = async () => {
+    if (!deleteTarget) return;
+    setIsDeleting(true);
+    try {
+      const res = await productService.deleteProduct(deleteTarget.productId || deleteTarget.id);
+      showToast(res.message || `Deleted "${deleteTarget.name}"`, 'success');
+      setDeleteTarget(null);
+      await loadProducts();
+    } catch (err) {
+      showToast(err.message || 'Failed to delete product.', 'danger');
+    } finally {
+      setIsDeleting(false);
     }
   };
 
@@ -114,7 +157,34 @@ export function AddProduct() {
       header: 'Date Added',
       key: 'createdAt',
       render: (row) => <span style={{ color: 'var(--text-muted)' }}>{formatDate(row.createdAt)}</span>
-    }
+    },
+    ...(canManageStock
+      ? [{
+          header: 'Actions',
+          key: 'actions',
+          align: 'right',
+          render: (row) => (
+            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 6 }}>
+              <button
+                type="button"
+                className="btn-table-action"
+                title="Edit Product"
+                onClick={() => openEditModal(row)}
+              >
+                <Pencil size={15} />
+              </button>
+              <button
+                type="button"
+                className="btn-table-action text-danger"
+                title="Delete Product"
+                onClick={() => setDeleteTarget(row)}
+              >
+                <Trash2 size={15} />
+              </button>
+            </div>
+          )
+        }]
+      : [])
   ];
 
   if (loading && products.length === 0) {
@@ -136,7 +206,7 @@ export function AddProduct() {
             <button
               type="button"
               className="btn btn-primary"
-              onClick={() => setIsModalOpen(true)}
+              onClick={openAddModal}
             >
               <Plus size={16} />
               <span>Add New Product</span>
@@ -182,21 +252,23 @@ export function AddProduct() {
                 }}>
                   <PackagePlus size={18} />
                 </div>
-                <h3>Add New Product</h3>
+                <h3>{editingProduct ? 'Edit Product' : 'Add New Product'}</h3>
               </div>
               <button
                 type="button"
                 className="modal-close-btn"
-                onClick={() => setIsModalOpen(false)}
+                onClick={() => { setIsModalOpen(false); setEditingProduct(null); }}
               >
                 <X size={18} />
               </button>
             </div>
 
-            <form onSubmit={handleCreateProduct}>
+            <form onSubmit={handleSaveProduct}>
               <div className="modal-body">
                 <p style={{ color: 'var(--text-muted)', fontSize: '0.8125rem', marginBottom: 16 }}>
-                  Create a master product record. Master products can subsequently be selected when adding stock.
+                  {editingProduct
+                    ? 'Update master product details. Linked stock quantities and transaction history are preserved.'
+                    : 'Create a master product record. Master products can subsequently be selected when adding stock.'}
                 </p>
 
                 <div className="form-group">
@@ -247,13 +319,24 @@ export function AddProduct() {
                   className="btn btn-primary"
                   disabled={submitting}
                 >
-                  {submitting ? 'Adding...' : 'Add Product'}
+                  {submitting ? (editingProduct ? 'Saving...' : 'Adding...') : (editingProduct ? 'Save Changes' : 'Add Product')}
                 </button>
               </div>
             </form>
           </div>
         </div>
       )}
+
+      <ConfirmationModal
+        isOpen={Boolean(deleteTarget)}
+        title="Delete Product"
+        message={`Are you sure you want to delete "${deleteTarget?.name}" from the master catalog? Products with existing inventory or transaction history cannot be deleted.`}
+        confirmText="Delete Product"
+        confirmVariant="danger"
+        isLoading={isDeleting}
+        onConfirm={handleConfirmDelete}
+        onClose={() => setDeleteTarget(null)}
+      />
     </div>
   );
 }

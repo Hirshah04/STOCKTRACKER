@@ -1426,6 +1426,250 @@ app.post('/api/products', authenticateToken, requireRole("owner", "partner"), as
   }
 });
 
+// PUT /api/products/:id (Update Master Product - Owner & Partner Only)
+app.put('/api/products/:id', authenticateToken, requireRole("owner", "partner"), async (req, res) => {
+  try {
+    const { id } = req.params;
+    const shopId = req.user.shopId;
+    const { name, category, sku, productCode } = req.body || {};
+
+    const product = await Product.findOne({ productId: id, shopId });
+    if (!product) {
+      return apiError(res, "Product not found", 404);
+    }
+
+    if (!name || !name.trim()) {
+      return apiError(res, "Product Name is required", 400);
+    }
+    if (!category || !category.trim()) {
+      return apiError(res, "Category is required", 400);
+    }
+
+    const cleanName = name.trim();
+    const cleanCategory = category.trim();
+    const cleanSku = (sku ?? productCode ?? "").trim();
+
+    const escapeRegex = (s) => s.replace(/[-[\]{}()*+?.,\\^$|#\s]/g, '\\$&');
+    const dupConditions = [
+      { name: { $regex: new RegExp(`^${escapeRegex(cleanName)}$`, 'i') } }
+    ];
+    if (cleanSku) {
+      dupConditions.push({ sku: { $regex: new RegExp(`^${escapeRegex(cleanSku)}$`, 'i') } });
+    }
+    const existing = await Product.findOne({
+      shopId,
+      productId: { $ne: id },
+      $or: dupConditions
+    });
+    if (existing) {
+      const msg = cleanSku && existing.sku && existing.sku.toLowerCase() === cleanSku.toLowerCase()
+        ? `Product with SKU/Code "${cleanSku}" already exists in master catalog`
+        : `Product "${cleanName}" already exists in master catalog`;
+      return apiError(res, msg, 400);
+    }
+
+    const oldName = product.name;
+    product.name = cleanName;
+    product.sku = cleanSku;
+    product.category = cleanCategory;
+    await product.save();
+
+    // Propagate name & category updates to linked Stock records without resetting quantities or prices
+    await Stock.updateMany(
+      { shopId, $or: [{ productId: id }, { name: oldName }] },
+      { $set: { name: cleanName, category: cleanCategory } }
+    );
+
+    return apiSuccess(res, {
+      id: product.productId,
+      productId: product.productId,
+      name: product.name,
+      sku: product.sku || "",
+      category: product.category,
+      createdBy: product.createdBy,
+      createdAt: product.createdAt,
+      updatedAt: product.updatedAt
+    }, `Product "${product.name}" updated successfully!`);
+  } catch (e) {
+    return handleRouteError(req, res, 'ROUTE_HANDLER', e);
+  }
+});
+
+// DELETE /api/products/:id (Delete Master Product if no stock/transaction history - Owner & Partner Only)
+app.delete('/api/products/:id', authenticateToken, requireRole("owner", "partner"), async (req, res) => {
+  try {
+    const { id } = req.params;
+    const shopId = req.user.shopId;
+
+    const product = await Product.findOne({ productId: id, shopId });
+    if (!product) {
+      return apiError(res, "Product not found", 404);
+    }
+
+    const [linkedStockCount, linkedTxCount] = await Promise.all([
+      Stock.countDocuments({ shopId, $or: [{ productId: id }, { name: product.name }] }),
+      Activity.countDocuments({
+        shopId,
+        productId: id,
+        type: { $in: ["add", "sell", "damage", "update", "delete"] }
+      })
+    ]);
+
+    if (linkedStockCount > 0 || linkedTxCount > 0) {
+      return apiError(
+        res,
+        `Cannot delete "${product.name}" because it has existing inventory or transaction history (${linkedStockCount} stock record(s), ${linkedTxCount} transaction(s)).`,
+        409
+      );
+    }
+
+    await Product.deleteOne({ _id: product._id });
+    return apiSuccess(res, null, `Product "${product.name}" deleted from master catalog.`);
+  } catch (e) {
+    return handleRouteError(req, res, 'ROUTE_HANDLER', e);
+  }
+});
+
+// ================= STOCK CATEGORY MANAGEMENT ENDPOINTS =================
+async function buildCategoryList(shopId) {
+  const [shop, products, stocks] = await Promise.all([
+    Shop.findOne({ shopId }).lean(),
+    Product.find({ shopId }, { category: 1 }).lean(),
+    Stock.find({ shopId }, { category: 1 }).lean()
+  ]);
+
+  const map = new Map();
+  const addEntry = (catName, type) => {
+    const clean = String(catName || '').trim();
+    if (!clean) return;
+    const key = clean.toLowerCase();
+    if (!map.has(key)) {
+      map.set(key, { name: clean, productCount: 0, stockCount: 0 });
+    }
+    const entry = map.get(key);
+    if (type === 'product') entry.productCount += 1;
+    if (type === 'stock') entry.stockCount += 1;
+  };
+
+  (shop?.categories || []).forEach(c => addEntry(c, 'shop'));
+  products.forEach(p => addEntry(p.category, 'product'));
+  stocks.forEach(s => addEntry(s.category, 'stock'));
+
+  return Array.from(map.values()).sort((a, b) => a.name.localeCompare(b.name));
+}
+
+app.get('/api/categories', authenticateToken, async (req, res) => {
+  try {
+    const categories = await buildCategoryList(req.user.shopId);
+    return apiSuccess(res, categories);
+  } catch (e) {
+    return handleRouteError(req, res, 'ROUTE_HANDLER', e);
+  }
+});
+
+app.post('/api/categories', authenticateToken, requireRole("owner", "partner"), async (req, res) => {
+  try {
+    const shopId = req.user.shopId;
+    const cleanName = String(req.body?.name || '').trim();
+    if (!cleanName) {
+      return apiError(res, "Category name is required", 400);
+    }
+
+    const existing = await buildCategoryList(shopId);
+    if (existing.some(c => c.name.toLowerCase() === cleanName.toLowerCase())) {
+      return apiError(res, `Category "${cleanName}" already exists`, 400);
+    }
+
+    await Shop.updateOne({ shopId }, { $addToSet: { categories: cleanName } });
+    return apiSuccess(res, { name: cleanName }, `Category "${cleanName}" added!`);
+  } catch (e) {
+    return handleRouteError(req, res, 'ROUTE_HANDLER', e);
+  }
+});
+
+app.put('/api/categories', authenticateToken, requireRole("owner", "partner"), async (req, res) => {
+  try {
+    const shopId = req.user.shopId;
+    const oldName = String(req.body?.oldName || '').trim();
+    const newName = String(req.body?.newName || '').trim();
+
+    if (!oldName || !newName) {
+      return apiError(res, "Both current and new category names are required", 400);
+    }
+
+    const existing = await buildCategoryList(shopId);
+    const hasOld = existing.some(c => c.name.toLowerCase() === oldName.toLowerCase());
+    if (!hasOld) {
+      return apiError(res, `Category "${oldName}" not found`, 404);
+    }
+
+    if (
+      oldName.toLowerCase() !== newName.toLowerCase() &&
+      existing.some(c => c.name.toLowerCase() === newName.toLowerCase())
+    ) {
+      return apiError(res, `Category "${newName}" already exists`, 400);
+    }
+
+    const escapeRegex = (s) => s.replace(/[-[\]{}()*+?.,\\^$|#\s]/g, '\\$&');
+    const catRegex = new RegExp(`^${escapeRegex(oldName)}$`, 'i');
+
+    await Promise.all([
+      Product.updateMany({ shopId, category: catRegex }, { $set: { category: newName } }),
+      Stock.updateMany({ shopId, category: catRegex }, { $set: { category: newName } })
+    ]);
+
+    const shop = await Shop.findOne({ shopId });
+    if (shop) {
+      const updated = (shop.categories || []).filter(c => !catRegex.test(c));
+      if (!updated.some(c => c.toLowerCase() === newName.toLowerCase())) {
+        updated.push(newName);
+      }
+      shop.categories = updated;
+      await shop.save();
+    }
+
+    return apiSuccess(res, { oldName, newName }, `Category renamed to "${newName}"!`);
+  } catch (e) {
+    return handleRouteError(req, res, 'ROUTE_HANDLER', e);
+  }
+});
+
+app.delete('/api/categories/:name', authenticateToken, requireRole("owner", "partner"), async (req, res) => {
+  try {
+    const shopId = req.user.shopId;
+    const targetName = String(req.params.name || '').trim();
+    if (!targetName) {
+      return apiError(res, "Category name is required", 400);
+    }
+
+    const escapeRegex = (s) => s.replace(/[-[\]{}()*+?.,\\^$|#\s]/g, '\\$&');
+    const catRegex = new RegExp(`^${escapeRegex(targetName)}$`, 'i');
+
+    const [productCount, stockCount] = await Promise.all([
+      Product.countDocuments({ shopId, category: catRegex }),
+      Stock.countDocuments({ shopId, category: catRegex })
+    ]);
+
+    if (productCount > 0 || stockCount > 0) {
+      return apiError(
+        res,
+        `Cannot delete category "${targetName}": it is linked to ${productCount} product(s) and ${stockCount} stock record(s).`,
+        409
+      );
+    }
+
+    const shop = await Shop.findOne({ shopId });
+    if (shop && Array.isArray(shop.categories)) {
+      shop.categories = shop.categories.filter(c => !catRegex.test(c));
+      await shop.save();
+    }
+
+    return apiSuccess(res, null, `Category "${targetName}" deleted.`);
+  } catch (e) {
+    return handleRouteError(req, res, 'ROUTE_HANDLER', e);
+  }
+});
+
 // ================= 6. STOCK CATALOG ENDPOINTS =================
 
 // GET /api/stocks (Protected)
@@ -1520,6 +1764,20 @@ app.get('/api/stocks/:id', authenticateToken, async (req, res) => {
 // In-flight idempotency guard to prevent concurrent double-submission races
 const inFlightIdempotencyKeys = new Set();
 
+function parseStrictNumber(value, { allowDecimal = false, min = 0 } = {}) {
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value) || value < min) return null;
+    if (!allowDecimal && !Number.isInteger(value)) return null;
+    return value;
+  }
+  const str = String(value ?? '').trim();
+  const pattern = allowDecimal ? /^(?:\d+\.?\d*|\.\d+)$/ : /^\d+$/;
+  if (!pattern.test(str)) return null;
+  const num = Number(str);
+  if (!Number.isFinite(num) || num < min) return null;
+  return num;
+}
+
 // POST /api/stocks (Add Stock - Owner & Partner Only, returns 403 Forbidden for Staff!)
 app.post('/api/stocks', authenticateToken, requireRole("owner", "partner"), async (req, res) => {
   const shopId = req.user.shopId;
@@ -1560,9 +1818,9 @@ app.post('/api/stocks', authenticateToken, requireRole("owner", "partner"), asyn
       return apiError(res, "Product selection is required", 400);
     }
 
-    const qty = parseInt(quantity, 10);
-    if (isNaN(qty) || qty <= 0) {
-      return apiError(res, "Quantity must be a positive number greater than 0", 400);
+    const qty = parseStrictNumber(quantity, { allowDecimal: false, min: 1 });
+    if (qty === null) {
+      return apiError(res, "Quantity must be a positive whole number greater than 0", 400);
     }
 
     const cleanUnit = (unit || "piece").toLowerCase();
@@ -1573,8 +1831,8 @@ app.post('/api/stocks', authenticateToken, requireRole("owner", "partner"), asyn
     // Validate Price
     let parsedPrice = null;
     if (price !== undefined && price !== null && price !== "") {
-      parsedPrice = parseFloat(price);
-      if (isNaN(parsedPrice) || parsedPrice < 0) {
+      parsedPrice = parseStrictNumber(price, { allowDecimal: true, min: 0 });
+      if (parsedPrice === null) {
         return apiError(res, "Price must be a valid non-negative number", 400);
       }
     }
@@ -1843,14 +2101,18 @@ app.put('/api/stocks/:id', authenticateToken, requireRole("owner", "partner"), a
   try {
     const { id } = req.params;
     const shopId = req.user.shopId;
-    const { quantity, unit, price, brandName, colour, location, ragNumber, minStock, lowStockAlertEnabled, lowStockThreshold } = req.body;
+    const { category, quantity, unit, price, brandName, colour, location, ragNumber, minStock, lowStockAlertEnabled, lowStockThreshold } = req.body;
 
     const stock = await Stock.findOne({ stockId: id, shopId });
     if (!stock) return apiError(res, "Stock item not found", 404);
 
+    if (category !== undefined && String(category).trim()) {
+      stock.category = String(category).trim();
+    }
+
     if (quantity !== undefined) {
-      const q = parseInt(quantity, 10);
-      if (isNaN(q)) return apiError(res, "Invalid quantity", 400);
+      const q = parseStrictNumber(quantity, { allowDecimal: false, min: 0 });
+      if (q === null) return apiError(res, "Invalid quantity", 400);
       stock.quantity = q;
     }
     if (unit) {
@@ -1858,9 +2120,9 @@ app.put('/api/stocks/:id', authenticateToken, requireRole("owner", "partner"), a
       if (!ALLOWED_UNITS.includes(u)) return apiError(res, "Invalid unit", 400);
       stock.unit = u;
     }
-    if (price !== undefined && price !== null) {
-      const p = parseFloat(price);
-      if (isNaN(p) || p < 0) return apiError(res, "Invalid price", 400);
+    if (price !== undefined && price !== null && price !== "") {
+      const p = parseStrictNumber(price, { allowDecimal: true, min: 0 });
+      if (p === null) return apiError(res, "Invalid price", 400);
       stock.price = p;
     }
     if (brandName !== undefined) stock.brandName = brandName.trim();
@@ -1929,15 +2191,15 @@ app.post('/api/stocks/:id/sell', authenticateToken, async (req, res) => {
       notes 
     } = req.body;
 
-    const sellQty = parseInt(quantity, 10);
-    if (isNaN(sellQty) || sellQty <= 0) {
-      return apiError(res, "Selling quantity must be greater than 0", 400);
+    const sellQty = parseStrictNumber(quantity, { allowDecimal: false, min: 1 });
+    if (sellQty === null) {
+      return apiError(res, "Selling quantity must be a positive whole number greater than 0", 400);
     }
 
     let parsedPrice = null;
     if (price !== undefined && price !== null && price !== "") {
-      parsedPrice = parseFloat(price);
-      if (isNaN(parsedPrice) || parsedPrice < 0) {
+      parsedPrice = parseStrictNumber(price, { allowDecimal: true, min: 0 });
+      if (parsedPrice === null) {
         return apiError(res, "Price must be a valid non-negative number", 400);
       }
     }
@@ -2009,9 +2271,9 @@ app.post('/api/stocks/:id/defective', authenticateToken, async (req, res) => {
     const shopId = req.user.shopId;
     const { quantity, notes } = req.body;
 
-    const defQty = parseInt(quantity, 10);
-    if (isNaN(defQty) || defQty <= 0) {
-      return apiError(res, "Defective quantity must be greater than 0", 400);
+    const defQty = parseStrictNumber(quantity, { allowDecimal: false, min: 1 });
+    if (defQty === null) {
+      return apiError(res, "Defective quantity must be a positive whole number greater than 0", 400);
     }
 
     const stock = await Stock.findOneAndUpdate(
@@ -2048,6 +2310,98 @@ app.post('/api/stocks/:id/defective', authenticateToken, async (req, res) => {
     });
 
     return apiSuccess(res, { ...stock.toObject(), id: stock.stockId }, `Logged ${defQty} defective ${stock.unit} for "${stock.name}"`);
+  } catch (e) {
+    return handleRouteError(req, res, 'ROUTE_HANDLER', e);
+  }
+});
+
+// PUT /api/sales/:activityId (Update Sale Entry & Recalculate Stock - Owner & Partner Only)
+app.put('/api/sales/:activityId', authenticateToken, requireRole("owner", "partner"), async (req, res) => {
+  try {
+    const { activityId } = req.params;
+    const shopId = req.user.shopId;
+    const { quantity, price, saleDate, transactionType, billNo, challanNo, notes, brandName } = req.body || {};
+
+    const sale = await Activity.findOne({ activityId, shopId, type: "sell" });
+    if (!sale) {
+      return apiError(res, "Sale record not found", 404);
+    }
+
+    const newQty = parseStrictNumber(quantity, { allowDecimal: false, min: 1 });
+    if (newQty === null) {
+      return apiError(res, "Selling quantity must be a positive whole number greater than 0", 400);
+    }
+
+    let parsedPrice = sale.price;
+    if (price !== undefined && price !== null && price !== "") {
+      parsedPrice = parseStrictNumber(price, { allowDecimal: true, min: 0 });
+      if (parsedPrice === null) {
+        return apiError(res, "Price must be a valid non-negative number", 400);
+      }
+    } else if (price === "") {
+      parsedPrice = null;
+    }
+
+    if (saleDate) {
+      if (isFutureDate(saleDate)) {
+        return apiError(res, "Sale Date cannot be in the future", 400);
+      }
+      const d = new Date(saleDate);
+      if (!isNaN(d.getTime())) {
+        sale.saleDate = d;
+        sale.timestamp = d;
+      }
+    }
+
+    const cleanTxType = (transactionType !== undefined ? String(transactionType) : (sale.transactionType || "")).toLowerCase();
+    sale.transactionType = cleanTxType;
+    sale.billNo = cleanTxType === "bill" ? String(billNo ?? sale.billNo ?? "").trim() : "";
+    sale.challanNo = cleanTxType === "challan" ? String(challanNo ?? sale.challanNo ?? "").trim() : "";
+    if (notes !== undefined) sale.notes = String(notes).trim() || "Counter sale";
+    if (brandName !== undefined) sale.brandName = String(brandName).trim();
+
+    const oldQty = Number(sale.quantity) || 0;
+    const qtyDelta = newQty - oldQty;
+    const isActiveSale = !['cancelled', 'returned'].includes(String(sale.status || 'completed').toLowerCase());
+
+    if (qtyDelta !== 0 && isActiveSale && sale.itemId) {
+      await Stock.findOneAndUpdate(
+        { stockId: sale.itemId, shopId },
+        { $inc: { quantity: -qtyDelta } }
+      );
+    }
+
+    sale.quantity = newQty;
+    sale.price = parsedPrice;
+    await sale.save();
+
+    return apiSuccess(res, { ...sale.toObject(), id: sale.activityId }, "Sale entry updated and inventory recalculated.");
+  } catch (e) {
+    return handleRouteError(req, res, 'ROUTE_HANDLER', e);
+  }
+});
+
+// DELETE /api/sales/:activityId (Delete Sale Entry & Reverse Stock Deduction - Owner & Partner Only)
+app.delete('/api/sales/:activityId', authenticateToken, requireRole("owner", "partner"), async (req, res) => {
+  try {
+    const { activityId } = req.params;
+    const shopId = req.user.shopId;
+
+    // Atomic delete prevents duplicate reversal on concurrent delete requests
+    const sale = await Activity.findOneAndDelete({ activityId, shopId, type: "sell" });
+    if (!sale) {
+      return apiError(res, "Sale record not found or already deleted", 404);
+    }
+
+    const isActiveSale = !['cancelled', 'returned'].includes(String(sale.status || 'completed').toLowerCase());
+    if (isActiveSale && sale.itemId && Number(sale.quantity) > 0) {
+      await Stock.findOneAndUpdate(
+        { stockId: sale.itemId, shopId },
+        { $inc: { quantity: Number(sale.quantity) } }
+      );
+    }
+
+    return apiSuccess(res, null, `Sale entry deleted and ${sale.quantity} ${sale.unit || 'unit'} restored to inventory.`);
   } catch (e) {
     return handleRouteError(req, res, 'ROUTE_HANDLER', e);
   }
@@ -2119,6 +2473,9 @@ app.get('/api/activities', authenticateToken, async (req, res) => {
       dealerName: doc.dealerName || "",
       buyDate: doc.buyDate,
       saleDate: doc.saleDate,
+      status: doc.status || "completed",
+      discount: doc.discount || 0,
+      refundAmount: doc.refundAmount || 0,
       transactionType: doc.transactionType || "",
       billNo: doc.billNo || "",
       challanNo: doc.challanNo || "",

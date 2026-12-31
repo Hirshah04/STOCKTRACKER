@@ -11,7 +11,7 @@
 import React, { useState, useEffect } from 'react';
 import { stockService } from '../services/stockService';
 import { useToast } from '../hooks/useToast';
-import { formatTimeAgo, formatUnit } from '../utils/formatters';
+import { formatTimeAgo, formatUnit, sanitizeNumericInput } from '../utils/formatters';
 import LoadingIndicator from '../components/LoadingIndicator';
 import { AlertOctagon, Check, History, AlertTriangle } from 'lucide-react';
 import './DefectiveStock.css';
@@ -146,10 +146,10 @@ export function DefectiveStock({ preselectedStockId = null, onNavigate }) {
               <label>Defective Quantity*</label>
               <div className="input-unit-wrapper">
                 <input
-                  type="number"
+                  type="text"
+                  inputMode="numeric"
                   value={quantity}
-                  onChange={(e) => setQuantity(e.target.value)}
-                  min="1"
+                  onChange={(e) => setQuantity(sanitizeNumericInput(e.target.value))}
                   required
                   placeholder="Enter quantity damaged"
                   className="form-control"

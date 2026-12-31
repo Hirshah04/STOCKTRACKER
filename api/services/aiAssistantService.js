@@ -47,6 +47,11 @@ function detectHorizonDays(q, defaultDays = 30) {
   return defaultDays;
 }
 
+const ACTIVITY_LOG_PATTERNS = [
+  /\b(activity\s*logs?|audit\s*logs?|audit\s*trail|user\s*activity|recent\s*activity)\b/i,
+  /\bwho\s+(added|edited|updated|deleted|removed|logged)\b/i
+];
+
 /**
  * Deterministic NLP Intent & Entity Recognition (with follow-up context).
  */
@@ -54,6 +59,10 @@ function recognizeIntent(question, { lastIntent } = {}) {
   const q = question.toLowerCase().trim();
   const period = detectPeriod(q, 'month');
   const horizonDays = detectHorizonDays(q, 30);
+
+  if (ACTIVITY_LOG_PATTERNS.some(pat => pat.test(q))) {
+    return { fnName: 'blocked_activity_log', params: {} };
+  }
 
   // Follow-up period refinement (e.g. "what about yesterday?", "and for this week?")
   if (lastIntent && ALLOWLISTED_FUNCTIONS[lastIntent] && q.split(/\s+/).length <= 6 && /\b(today|yesterday|week|month|year|all)\b/.test(q) && !/revenue|sell|stock|predict|category|product|restock/.test(q)) {
@@ -395,7 +404,14 @@ async function handleChatQuery({ shopId, message, lastIntent = null, tzOffsetMin
   });
 
   let assistantPayload;
-  if (!fnName || !ALLOWLISTED_FUNCTIONS[fnName]) {
+  if (fnName === 'blocked_activity_log') {
+    assistantPayload = {
+      answer: 'Activity Log and audit trail data are not accessible to the AI Assistant. Please open the **Activity Logs** page to view user actions and audit records.\n\nI can still help with **revenue**, **product/category sales**, **stock movement**, **demand forecasts**, and **reorder recommendations**.',
+      intent: 'blocked_activity_log',
+      table: null,
+      chart: null
+    };
+  } else if (!fnName || !ALLOWLISTED_FUNCTIONS[fnName]) {
     assistantPayload = {
       answer: 'I can help with your **revenue**, **product/category sales**, **stock movement**, **demand forecasts**, **stock-out alerts**, and **reorder recommendations**. Try asking:\n• "What is my total revenue today?"\n• "Show revenue category-wise"\n• "Which products need restocking?"\n• "Predict my sales for the next 30 days"',
       intent: 'help',

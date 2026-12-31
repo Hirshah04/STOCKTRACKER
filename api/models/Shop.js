@@ -6,7 +6,8 @@ const shopSchema = new mongoose.Schema({
   phone: { type: String, default: "", trim: true },
   email: { type: String, default: "", trim: true },
   ownerEmail: { type: String, default: "", lowercase: true, trim: true },
-  ownerUsername: { type: String, default: "" }
+  ownerUsername: { type: String, default: "" },
+  categories: { type: [String], default: [] }
 }, {
   timestamps: true
 });

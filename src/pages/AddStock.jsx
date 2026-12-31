@@ -13,7 +13,7 @@ import { stockService } from '../services/stockService';
 import { productService } from '../services/productService';
 import { useAuth } from '../hooks/useAuth';
 import { useToast } from '../hooks/useToast';
-import { getTodayString, isFutureDate } from '../utils/formatters';
+import { getTodayString, isFutureDate, sanitizeNumericInput } from '../utils/formatters';
 import LoadingIndicator from '../components/LoadingIndicator';
 import { PlusCircle, ArrowLeft, Check, Layers, AlertCircle } from 'lucide-react';
 import './AddStock.css';
@@ -294,10 +294,10 @@ export function AddStock({ onNavigate }) {
                   <div className="form-group">
                     <label>Quantity to Add*</label>
                     <input
-                      type="number"
+                      type="text"
+                      inputMode="numeric"
                       value={quantity}
-                      onChange={(e) => setQuantity(e.target.value)}
-                      min="1"
+                      onChange={(e) => setQuantity(sanitizeNumericInput(e.target.value))}
                       required
                       placeholder="e.g. 50"
                       className="form-control"
@@ -307,11 +307,10 @@ export function AddStock({ onNavigate }) {
                   <div className="form-group">
                     <label>Cost / Selling Price (₹) (Optional)</label>
                     <input
-                      type="number"
+                      type="text"
+                      inputMode="decimal"
                       value={price}
-                      onChange={(e) => setPrice(e.target.value)}
-                      min="0"
-                      step="any"
+                      onChange={(e) => setPrice(sanitizeNumericInput(e.target.value, { allowDecimal: true }))}
                       placeholder="e.g. 450"
                       className="form-control"
                     />
@@ -438,10 +437,10 @@ export function AddStock({ onNavigate }) {
                     <div className="form-group">
                       <label>Low Stock Alert Threshold</label>
                       <input
-                        type="number"
+                        type="text"
+                        inputMode="numeric"
                         value={lowStockThreshold}
-                        onChange={(e) => setLowStockThreshold(e.target.value)}
-                        min="0"
+                        onChange={(e) => setLowStockThreshold(sanitizeNumericInput(e.target.value))}
                         placeholder="e.g. 10"
                         className="form-control"
                       />

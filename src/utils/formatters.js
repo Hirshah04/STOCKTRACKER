@@ -73,3 +73,28 @@ export function isFutureDate(dateStr) {
   const todayEnd = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 23, 59, 59, 999);
   return d > todayEnd;
 }
+
+/**
+ * Sanitizes text-based numeric input:
+ * - allowDecimal = false: digits 0-9 only (whole numbers)
+ * - allowDecimal = true: digits 0-9 and at most one decimal point '.'
+ */
+export function sanitizeNumericInput(value, { allowDecimal = false } = {}) {
+  const str = String(value ?? '');
+  if (!allowDecimal) {
+    return str.replace(/\D/g, '');
+  }
+  const cleaned = str.replace(/[^0-9.]/g, '');
+  const firstDot = cleaned.indexOf('.');
+  if (firstDot === -1) return cleaned;
+  return cleaned.slice(0, firstDot + 1) + cleaned.slice(firstDot + 1).replace(/\./g, '');
+}
+
+export function isValidNumericValue(value, { allowDecimal = false, required = false, min = 0 } = {}) {
+  const str = String(value ?? '').trim();
+  if (!str) return !required;
+  const pattern = allowDecimal ? /^(?:\d+\.?\d*|\.\d+)$/ : /^\d+$/;
+  if (!pattern.test(str)) return false;
+  const num = Number(str);
+  return Number.isFinite(num) && num >= min;
+}

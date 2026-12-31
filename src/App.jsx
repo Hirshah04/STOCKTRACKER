@@ -28,6 +28,8 @@ import SellStock from './pages/SellStock';
 import DefectiveStock from './pages/DefectiveStock';
 import StockCategory from './pages/StockCategory';
 import ActivityLog from './pages/ActivityLog';
+import TotalSellStock from './pages/TotalSellStock';
+import UniqueProductStock from './pages/UniqueProductStock';
 import AIAssistant from './pages/AIAssistant';
 import Profile from './pages/Profile';
 
@@ -86,6 +88,8 @@ function MainApp() {
     'inventory': 'Stock Catalog & Inventory',
     'add-stock': 'Add Stock & Deliveries',
     'sell-stock': 'Sell Stock & Counter Sales',
+    'total-sell-stock': 'Total Sell Stock',
+    'unique-product-stock': 'Unique Product Stock',
     'defective-stock': 'Defective & Damaged Goods',
     'transactions': 'Activity Logs & Audit Trail',
     'ai-assistant': 'AI Business Assistant',
@@ -145,6 +149,14 @@ function MainApp() {
 
           {activeTab === 'transactions' && (
             <ActivityLog />
+          )}
+
+          {activeTab === 'total-sell-stock' && (
+            <TotalSellStock onNavigate={handleTabChange} />
+          )}
+
+          {activeTab === 'unique-product-stock' && (
+            <UniqueProductStock onNavigate={handleTabChange} />
           )}
 
           {activeTab === 'ai-assistant' && canManageStock && (
